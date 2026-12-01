@@ -1,0 +1,13 @@
+Atum contains source from Herdr 0.9.5 (e8d7d970).
+Herdr contributors · https://github.com/herdrdev/herdr
+Herdr is licensed under Apache License 2.0. See LICENSE.
+
+The native macOS client uses GPUI from Zed Industries and contributors,
+licensed under Apache License 2.0. https://github.com/zed-industries/zed
+
+The macOS bundle includes third-party notices in Contents/Resources/licenses.
+cargo.txt lists the Rust packages reported by Cargo, their declared licenses,
+and the license texts provided by those packages. This includes portable-pty.
+cargo-upstream.txt contains additional notices from upstream repositories.
+The accompanying native notices cover libghostty-vt and components used by
+its Zig build, including Highway, simdutf, uucode, Wuffs and zlib.

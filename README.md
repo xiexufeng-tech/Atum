@@ -1,0 +1,62 @@
+# Atum
+
+Atum 是用 Rust 实现的桌面终端复用器。默认启动 GPUI 原生窗口。后台服务管理工作区、标签页、窗格和 PTY。关闭窗口后，进程继续运行。再次启动 Atum 即可重连。
+
+## 在 macOS 上运行
+
+准备 Rust stable、Xcode、Metal 工具链和 Zig 0.16.0。打包时还需要 Python 3。首次构建需要联网获取锁定的依赖。Zig 可以放在 PATH 中，也可以通过环境变量 ZIG 指定可执行文件。
+
+```sh
+cargo run --locked --bin atum
+```
+
+在仓库根目录执行以下命令，即可生成 Finder 能打开的应用包。
+
+```sh
+./scripts/package-macos.sh
+```
+
+打包脚本输出应用包的绝对路径。默认生成发行构建。传入 `debug` 可生成调试构建。可以把应用包复制到“应用程序”，然后双击启动。应用包包含当前构建架构的可执行文件，并使用本机临时签名。
+
+应用内的命令行程序位于 `Atum.app/Contents/MacOS/atum`。若已将应用安装到“应用程序”，可以运行以下命令。
+
+```sh
+/Applications/Atum.app/Contents/MacOS/atum workspace list
+```
+
+## 基本操作
+
+- 点击标签栏的加号，新建标签页。点击侧栏底部的 menu 查看可用动作与快捷键。
+- 默认先按 Ctrl+B，再按小写 v 向右分割窗格。按 Ctrl+B 再按小写 q 分离窗口。
+- 鼠标可以切换窗格、拖动分隔线、选择文本和滚动。macOS 可以用 Cmd+V 粘贴。
+- 在终端运行 `atum --terminal` 可连接同一个后台服务。运行 `atum --terminal --remote HOST` 可通过 SSH 连接远端。将 `HOST` 替换为可登录的 SSH 主机。
+- 打开命名会话可使用 atum session attach work。每个会话有独立的服务器与快照。
+- 调试构建在 XDG_CONFIG_HOME 下使用 atum-dev 目录，发布构建使用 atum。CLI 和图形窗口连接同一套本地 API。
+
+如需指定本地套接字，设置 `ATUM_SOCKET_PATH` 即可覆盖 JSON API 路径。客户端路径会自动派生。例如 `/tmp/atum.sock` 对应 `/tmp/atum-client.sock`。只需指定客户端路径时，可单独设置 `ATUM_CLIENT_SOCKET_PATH`。使用 `--session` 指定会话时，会话路径优先。
+
+以下命令假设 `atum` 在 PATH 中。窗格 ID 取自 `pane list`。
+
+```sh
+atum workspace list
+atum tab list
+atum pane list
+atum pane split w1:p1 --direction right
+atum pane read w1:p1 --source visible
+atum agent list
+atum worktree --help
+atum machine --help
+atum plugin --help
+atum api schema --json
+```
+
+## 实现
+
+- 后台保留 Herdr 的 portable-pty、Ghostty VT 解析、智能体检测、持久化、SSH 桥接及插件机制。CLI、命名会话和按行分隔的 JSON API 共享服务端状态。
+- src/client/desktop 是原生显示和输入层。GPUI 直接绘制语义帧的单元格、光标和图片。客户端复用 Herdr 的布局、命中测试和交互状态，Ratatui 的内存缓冲区仍用于生成语义网格。
+- 原生输入经过与窗格相同的会话事件循环。窗口尺寸变化会更新 PTY。界面默认使用黑白灰。终端程序输出的 ANSI 颜色单独保留。
+- 插件和远端保持 Herdr 的协议与环境变量兼容性。Atum 使用自己的本地配置目录。当前源码构建通过重新构建更新。
+
+## 来源
+
+Atum 基于 Herdr 0.9.5，源版本为 e8d7d970。上游来源和授权见项目根目录的 `LICENSE` 和 `NOTICE`。应用包的 `Contents/Resources/licenses` 包含依赖清单和许可证。
