@@ -289,7 +289,7 @@ pub(crate) fn local_server_connection_error(error: std::io::Error) -> std::io::E
         error.kind(),
         format!(
             "For an elevated server, use an administrator terminal. Sharing with ordinary \
-             clients requires stopping it there and restarting its `herdr server` command \
+             clients requires stopping it there and restarting its `atum server` command \
              with --allow-unelevated-clients (closes panes). {error}"
         ),
     )
@@ -672,7 +672,7 @@ const FOREGROUND_PROCESS_SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(25
 const FOREGROUND_SELECTION_RECHECK: Duration = Duration::from_secs(5);
 const FOREGROUND_SELECTION_CACHE_CAPACITY: usize = 1_024;
 const FOREGROUND_SELECTION_CACHE_RETENTION: Duration = Duration::from_secs(60);
-const PANE_RUNTIME_MARKER_ENV_VAR: &str = "HERDR_PANE_RUNTIME_ID";
+const PANE_RUNTIME_MARKER_ENV_VAR: &str = "ATUM_PANE_RUNTIME_ID";
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -690,7 +690,7 @@ thread_local! {
 
 /// Native processor architecture of the Windows host as an
 /// `IMAGE_FILE_MACHINE_*` value. `IsWow64Process2` reports the native machine
-/// even when an x64 Herdr runs under emulation on Windows ARM64, which the
+/// even when an x64 Atum runs under emulation on Windows ARM64, which the
 /// build target alone cannot reveal.
 pub(crate) fn native_machine_type() -> u16 {
     let mut process_machine = 0u16;
@@ -880,7 +880,7 @@ pub(crate) fn create_remote_ssh_config_dir(_control_socket_name: &str) -> std::i
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
-        "failed to create private herdr ssh config directory",
+        "failed to create private atum ssh config directory",
     ))
 }
 
@@ -3179,7 +3179,7 @@ fn read_unicode_string(process: HANDLE, unicode: UNICODE_STRING) -> Option<Strin
 
 // Prefix-mode ASCII input source support (see `switch_ascii_input_source_in_prefix`).
 //
-// Windows IMEs live in the terminal-emulator process, not in herdr. Empirically:
+// Windows IMEs live in the terminal-emulator process, not in atum. Empirically:
 //   - `WM_IME_CONTROL` / `IMC_GETOPENSTATUS` reads whether the IME is open
 //     (composing native characters) reliably across the process boundary (this
 //     is what kren-select uses), so we detect state with it. The read goes
@@ -3223,7 +3223,7 @@ const IME_STATUS_READ_TIMEOUT_MS: u32 = 200;
 /// Reads the IME open status (`IMC_GETOPENSTATUS`) with a bounded timeout.
 ///
 /// `WM_IME_CONTROL` crosses into the terminal-emulator process, and a plain
-/// `SendMessageW` would block herdr's client thread until that process responds
+/// `SendMessageW` would block atum's client thread until that process responds
 /// (indefinitely if it is hung). `SendMessageTimeoutW` with `SMTO_ABORTIFHUNG`
 /// caps the wait; on timeout or failure this returns `None` and callers leave
 /// the IME untouched rather than blocking or guessing.
@@ -3501,7 +3501,7 @@ mod tests {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
         use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
-        let path = std::path::PathBuf::from(format!("herdr-busy-{}", std::process::id()));
+        let path = std::path::PathBuf::from(format!("atum-busy-{}", std::process::id()));
         let name = super::wide_null(&format!(r"\\.\pipe\{}", path.display()));
         let handle = unsafe {
             CreateNamedPipeW(
@@ -3564,8 +3564,7 @@ mod tests {
         };
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-        let path =
-            std::env::temp_dir().join(format!("herdr-user-pipe-{}.sock", std::process::id()));
+        let path = std::env::temp_dir().join(format!("atum-user-pipe-{}.sock", std::process::id()));
         let listener = crate::ipc::bind_local_listener(&path).unwrap();
         let mut raw_token = std::ptr::null_mut();
         assert_ne!(
@@ -3746,7 +3745,7 @@ mod tests {
     #[test]
     fn windows_plugin_runtime_path_keeps_extended_path_when_normal_form_is_not_equivalent() {
         let path = std::path::PathBuf::from(format!(
-            r"\\?\C:\herdr-missing-plugin-runtime-path-{}",
+            r"\\?\C:\atum-missing-plugin-runtime-path-{}",
             std::process::id()
         ));
         assert_eq!(super::plugin_runtime_path_platform(&path), path);
@@ -3757,7 +3756,7 @@ mod tests {
         use std::os::windows::ffi::OsStrExt;
 
         let base = std::env::temp_dir().join(format!(
-            "herdr-plugin-runtime-path-limit-test-{}",
+            "atum-plugin-runtime-path-limit-test-{}",
             std::process::id()
         ));
         fs::create_dir_all(&base).expect("create test base");
@@ -3801,7 +3800,7 @@ mod tests {
     #[test]
     fn private_remote_directory_supports_long_paths() {
         let base = std::env::temp_dir().join(format!(
-            "herdr-private-remote-dir-test-{}",
+            "atum-private-remote-dir-test-{}",
             std::process::id()
         ));
         fs::create_dir_all(&base).expect("create test base");
@@ -3943,7 +3942,7 @@ mod tests {
     fn windows_shells_round_trip_agent_arguments_through_a_real_command() {
         let _lock = crate::integration::integration_env_lock();
         let base = std::env::temp_dir().join(format!(
-            "herdr-agent-argv-{}-{}",
+            "atum-agent-argv-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3954,7 +3953,7 @@ mod tests {
         let helper = base.join("pi.cmd");
         fs::write(
             &helper,
-            "@echo off\r\n>\"%HERDR_ARGV_CAPTURE%\" (\r\necho(%~1\r\necho(%~2\r\necho(%~3\r\necho(%~4\r\necho(%~5\r\necho(%~6\r\necho(%~7\r\n)\r\n",
+            "@echo off\r\n>\"%ATUM_ARGV_CAPTURE%\" (\r\necho(%~1\r\necho(%~2\r\necho(%~3\r\necho(%~4\r\necho(%~5\r\necho(%~6\r\necho(%~7\r\n)\r\n",
         )
         .unwrap();
         let argv = vec![
@@ -3981,7 +3980,7 @@ mod tests {
             };
             process
                 .env("PATH", &path)
-                .env("HERDR_ARGV_CAPTURE", capture)
+                .env("ATUM_ARGV_CAPTURE", capture)
                 .env("PSExecutionPolicyPreference", "Bypass")
                 .status()
                 .unwrap()
@@ -4012,7 +4011,7 @@ mod tests {
         fs::remove_file(helper).unwrap();
         fs::write(
             base.join("pi.ps1"),
-            "Set-Content -LiteralPath $env:HERDR_ARGV_CAPTURE -Value @(\"$($args[0])\", \"$($args[1])\", \"$($args[2])\", \"$($args[3])\", \"$($args[4])\", \"$($args[5])\", \"$($args[6])\")\r\n",
+            "Set-Content -LiteralPath $env:ATUM_ARGV_CAPTURE -Value @(\"$($args[0])\", \"$($args[1])\", \"$($args[2])\", \"$($args[3])\", \"$($args[4])\", \"$($args[5])\", \"$($args[6])\")\r\n",
         )
         .unwrap();
         for shell in ["powershell.exe", "cmd.exe"] {
@@ -4029,13 +4028,13 @@ mod tests {
         let _ = fs::remove_dir_all(base);
     }
 
-    const CONSOLE_TEST_CHILD_ENV: &str = "HERDR_TEST_CONSOLE_CHILD_MODE";
-    const CONSOLE_TEST_PARENT_PID_ENV: &str = "HERDR_TEST_CONSOLE_PARENT_PID";
-    const WMI_DAEMON_TEST_CHILD_ENV: &str = "HERDR_TEST_WMI_DAEMON_CHILD";
+    const CONSOLE_TEST_CHILD_ENV: &str = "ATUM_TEST_CONSOLE_CHILD_MODE";
+    const CONSOLE_TEST_PARENT_PID_ENV: &str = "ATUM_TEST_CONSOLE_PARENT_PID";
+    const WMI_DAEMON_TEST_CHILD_ENV: &str = "ATUM_TEST_WMI_DAEMON_CHILD";
 
     #[test]
     fn windows_daemon_readiness_checks_job_limits_and_console() {
-        const CHILD_ENV: &str = "HERDR_TEST_DAEMON_READINESS_CHILD";
+        const CHILD_ENV: &str = "ATUM_TEST_DAEMON_READINESS_CHILD";
         if std::env::var_os(CHILD_ENV).is_some() {
             use super::*;
 
@@ -4120,7 +4119,7 @@ mod tests {
         }
 
         let base = std::env::temp_dir().join(format!(
-            "herdr-wmi-daemon-test-{}-{}",
+            "atum-wmi-daemon-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4304,7 +4303,7 @@ mod tests {
     #[test]
     fn detached_custom_command_preserves_quoted_command_tail() {
         let path = std::env::temp_dir().join(format!(
-            "herdr-raw-command-quotes-{}.txt",
+            "atum-raw-command-quotes-{}.txt",
             std::process::id()
         ));
         let command = format!(r#"echo "hi" > "{}""#, path.display());
@@ -4325,7 +4324,7 @@ mod tests {
         use std::io::{Read, Write};
         use std::path::PathBuf;
 
-        let name = format!("Herdr-Cwd-Case-{}", std::process::id());
+        let name = format!("Atum-Cwd-Case-{}", std::process::id());
         let cwd = std::env::temp_dir().join(&name);
         fs::create_dir_all(&cwd).expect("create cwd fixture");
         let cwd = super::normalize_cwd_for_launch_platform(&cwd);
@@ -4378,17 +4377,17 @@ mod tests {
                     String::from_utf8_lossy(&output)
                 ))
             };
-            writeln!(child.stdin.as_ref().unwrap(), "echo herdr-cwd-ready\r")
+            writeln!(child.stdin.as_ref().unwrap(), "echo atum-cwd-ready\r")
                 .expect("check cmd readiness");
-            let ready = wait_for(b"herdr-cwd-ready");
+            let ready = wait_for(b"atum-cwd-ready");
             let initial = super::process_cwd(child.id());
             writeln!(
                 child.stdin.as_ref().unwrap(),
-                "cd /d \"{}\" 2>&1 && echo herdr-cwd-changed\r",
+                "cd /d \"{}\" 2>&1 && echo atum-cwd-changed\r",
                 changed.display()
             )
             .expect("change cmd cwd");
-            let cd_completed = wait_for(b"herdr-cwd-changed");
+            let cd_completed = wait_for(b"atum-cwd-changed");
             let after_cd = super::process_cwd(child.id());
             let pane_cwd = super::pane_process_cwd(child.id());
             let _ = child.kill();
@@ -5223,7 +5222,7 @@ mod tests {
                 "node.exe",
                 &[
                     "node.exe",
-                    "C:\\Users\\herdr\\AppData\\Roaming\\npm\\node_modules\\codex\\bin\\codex.js",
+                    "C:\\Users\\atum\\AppData\\Roaming\\npm\\node_modules\\codex\\bin\\codex.js",
                 ],
             ),
         ];
@@ -5247,7 +5246,7 @@ mod tests {
                     "/D",
                     "/S",
                     "/C",
-                    "C:\\Users\\herdr\\AppData\\Roaming\\npm\\codex.cmd --model gpt-5",
+                    "C:\\Users\\atum\\AppData\\Roaming\\npm\\codex.cmd --model gpt-5",
                 ],
             ),
         ];
@@ -5268,14 +5267,14 @@ mod tests {
                 "node.exe",
                 &[
                     "node.exe",
-                    "C:\\Users\\herdr\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js",
+                    "C:\\Users\\atum\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js",
                 ],
             ),
             test_entry(
                 30,
                 20,
                 "codex.exe",
-                &["C:\\Users\\herdr\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe"],
+                &["C:\\Users\\atum\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe"],
             ),
             test_entry(40, 30, "node_repl.exe", &["node_repl.exe"]),
             test_entry(
@@ -5450,7 +5449,7 @@ mod tests {
 
     #[test]
     fn scrollback_editor_argv_uses_editor_env_and_appends_path() {
-        let path = std::path::Path::new(r"C:\Users\User\AppData\Local\Temp\herdr scrollback.txt");
+        let path = std::path::Path::new(r"C:\Users\User\AppData\Local\Temp\atum scrollback.txt");
         let argv = super::scrollback_editor_argv_with_env(
             path,
             Some(r#""C:\Program Files\Microsoft VS Code\Code.exe" --wait"#),
@@ -5464,7 +5463,7 @@ mod tests {
 
     #[test]
     fn scrollback_editor_argv_falls_back_to_notepad() {
-        let path = std::path::Path::new(r"C:\Temp\herdr-scrollback.txt");
+        let path = std::path::Path::new(r"C:\Temp\atum-scrollback.txt");
         let argv = super::scrollback_editor_argv_with_env(path, None).unwrap();
 
         assert_eq!(
@@ -5530,7 +5529,7 @@ mod tests {
 
     #[test]
     fn process_environment_variable_parser_reads_case_insensitive_marker() {
-        let environment: Vec<u16> = "PATH=C:\\Windows\0herdr_pane_runtime_id=pane-a\0\0"
+        let environment: Vec<u16> = "PATH=C:\\Windows\0atum_pane_runtime_id=pane-a\0\0"
             .encode_utf16()
             .collect();
 
@@ -5555,7 +5554,7 @@ mod tests {
     #[test]
     fn pane_runtime_marker_is_added_only_to_git_bash_environment() {
         let root = std::env::temp_dir().join(format!(
-            "herdr-git-bash-test-{}",
+            "atum-git-bash-test-{}",
             super::next_pane_runtime_marker()
         ));
         fs::create_dir_all(root.join("bin")).expect("create Git Bash bin fixture");

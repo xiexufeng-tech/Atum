@@ -8,7 +8,7 @@ use interprocess::local_socket::traits::Stream as _;
 
 use crate::ipc::LocalStream;
 
-pub const SESSION_ENV_VAR: &str = "HERDR_SESSION";
+pub const SESSION_ENV_VAR: &str = "ATUM_SESSION";
 pub const DEFAULT_SESSION_NAME: &str = "default";
 
 const MAX_SESSION_NAME_LEN: usize = 64;
@@ -27,57 +27,6 @@ pub struct SessionInfo {
     pub connection_error: Option<String>,
     pub socket_path: String,
     pub session_dir: String,
-}
-
-/// Resolve the local endpoint before CLI dispatch or spawning any threads.
-pub(crate) fn configure_process_environment() {
-    let in_herdr_pane = std::env::var(crate::HERDR_ENV_VAR).as_deref()
-        == Ok(crate::HERDR_ENV_VALUE)
-        && std::env::var_os("HERDR_BIN_PATH")
-            .as_deref()
-            .and_then(|path| Path::new(path).file_name())
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                name.eq_ignore_ascii_case("herdr") || name.eq_ignore_ascii_case("herdr.exe")
-            });
-    if in_herdr_pane {
-        for key in [
-            crate::HERDR_ENV_VAR,
-            crate::api::SOCKET_PATH_ENV_VAR,
-            crate::server::socket_paths::CLIENT_SOCKET_PATH_ENV_VAR,
-            crate::config::CONFIG_PATH_ENV_VAR,
-            SESSION_ENV_VAR,
-            "HERDR_BIN_PATH",
-            "HERDR_PANE_ID",
-            "HERDR_TAB_ID",
-            "HERDR_WORKSPACE_ID",
-            crate::remote::REMOTE_PREFERENCES_ENV_VAR,
-            crate::remote::REMOTE_KEYBINDINGS_ENV_VAR,
-            crate::remote::REATTACH_COMMAND_ENV_VAR,
-        ] {
-            std::env::remove_var(key);
-        }
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("HERDR_PLUGIN_") {
-                std::env::remove_var(key);
-            }
-        }
-    }
-
-    // Consume aliases once. Internal launches can then replace the selected
-    // socket for a named session or SSH bridge using the compatible variables.
-    for (key, compatible_key) in [
-        ("ATUM_SOCKET_PATH", crate::api::SOCKET_PATH_ENV_VAR),
-        (
-            "ATUM_CLIENT_SOCKET_PATH",
-            crate::server::socket_paths::CLIENT_SOCKET_PATH_ENV_VAR,
-        ),
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            std::env::set_var(compatible_key, value);
-            std::env::remove_var(key);
-        }
-    }
 }
 
 pub fn configure_from_args(args: &[String]) -> Result<Vec<String>, String> {
@@ -220,7 +169,7 @@ pub fn data_dir_for(name: Option<&str>) -> PathBuf {
 }
 
 pub fn api_socket_path_for(name: Option<&str>) -> PathBuf {
-    data_dir_for(name).join("herdr.sock")
+    data_dir_for(name).join("atum.sock")
 }
 
 pub fn active_api_socket_path() -> PathBuf {
@@ -234,7 +183,7 @@ pub fn active_api_socket_path() -> PathBuf {
 }
 
 pub fn client_socket_path_for(name: Option<&str>) -> PathBuf {
-    data_dir_for(name).join("herdr-client.sock")
+    data_dir_for(name).join("atum-client.sock")
 }
 
 pub fn list_sessions() -> std::io::Result<Vec<SessionInfo>> {
@@ -364,7 +313,7 @@ pub fn delete_session(name: &str) -> Result<SessionInfo, String> {
     let Some(dir) = exact_session_dir_for_delete(name)? else {
         return Ok(session_info(Some(name)));
     };
-    let socket_path = dir.join("herdr.sock");
+    let socket_path = dir.join("atum.sock");
     if is_running_at(&socket_path) {
         return Err(format!(
             "session {name} is running; stop it before deleting"
@@ -572,7 +521,7 @@ mod tests {
 
         let _guard = env_lock().lock().unwrap();
         let config_home =
-            std::env::temp_dir().join(format!("herdr-session-denied-{}", std::process::id()));
+            std::env::temp_dir().join(format!("atum-session-denied-{}", std::process::id()));
         let previous_config_home = std::env::var_os("XDG_CONFIG_HOME");
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
         let denied_path = api_socket_path_for(Some("denied"));
@@ -635,7 +584,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("herdr-{name}-{}-{nanos}", std::process::id()))
+        std::env::temp_dir().join(format!("atum-{name}-{}-{nanos}", std::process::id()))
     }
 
     #[cfg(unix)]
@@ -776,7 +725,7 @@ mod tests {
         std::env::remove_var(SESSION_ENV_VAR);
         clear_explicit_session_for_test();
         let args = vec![
-            "herdr".to_string(),
+            "atum".to_string(),
             "--session".to_string(),
             "work".to_string(),
             "workspace".to_string(),
@@ -787,7 +736,7 @@ mod tests {
 
         assert_eq!(std::env::var(SESSION_ENV_VAR).as_deref(), Ok("work"));
         assert!(explicit_session_requested());
-        assert_eq!(cleaned, vec!["herdr", "workspace", "list"]);
+        assert_eq!(cleaned, vec!["atum", "workspace", "list"]);
         std::env::remove_var(SESSION_ENV_VAR);
         clear_explicit_session_for_test();
     }
@@ -798,7 +747,7 @@ mod tests {
         std::env::remove_var(SESSION_ENV_VAR);
         clear_explicit_session_for_test();
         let args = vec![
-            "herdr".to_string(),
+            "atum".to_string(),
             "server".to_string(),
             "stop".to_string(),
             "--session=api".to_string(),
@@ -808,7 +757,7 @@ mod tests {
 
         assert_eq!(std::env::var(SESSION_ENV_VAR).as_deref(), Ok("api"));
         assert!(explicit_session_requested());
-        assert_eq!(cleaned, vec!["herdr", "server", "stop"]);
+        assert_eq!(cleaned, vec!["atum", "server", "stop"]);
         std::env::remove_var(SESSION_ENV_VAR);
         clear_explicit_session_for_test();
     }
@@ -819,7 +768,7 @@ mod tests {
         std::env::remove_var(SESSION_ENV_VAR);
         clear_explicit_session_for_test();
         let args = vec![
-            "herdr".to_string(),
+            "atum".to_string(),
             "agent".to_string(),
             "start".to_string(),
             "repro".to_string(),
@@ -842,7 +791,7 @@ mod tests {
         std::env::remove_var(SESSION_ENV_VAR);
         clear_explicit_session_for_test();
         let args = vec![
-            "herdr".to_string(),
+            "atum".to_string(),
             "agent".to_string(),
             "start".to_string(),
             "repro".to_string(),
@@ -865,7 +814,7 @@ mod tests {
         std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, "/tmp/inherited.sock");
         clear_explicit_session_for_test();
         let args = vec![
-            "herdr".to_string(),
+            "atum".to_string(),
             "session".to_string(),
             "attach".to_string(),
             "work".to_string(),
@@ -875,7 +824,7 @@ mod tests {
 
         assert_eq!(std::env::var(SESSION_ENV_VAR).as_deref(), Ok("work"));
         assert!(explicit_session_requested());
-        assert_eq!(cleaned, vec!["herdr"]);
+        assert_eq!(cleaned, vec!["atum"]);
         std::env::remove_var(SESSION_ENV_VAR);
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
         clear_explicit_session_for_test();
@@ -887,7 +836,7 @@ mod tests {
         std::env::remove_var(SESSION_ENV_VAR);
         clear_explicit_session_for_test();
         let args = vec![
-            "herdr".to_string(),
+            "atum".to_string(),
             "session".to_string(),
             "attach".to_string(),
             "-h".to_string(),
@@ -903,13 +852,13 @@ mod tests {
     fn configure_from_args_maps_default_session_name_to_default_path() {
         let _guard = env_lock().lock().unwrap();
         let config_home =
-            std::env::temp_dir().join(format!("herdr-session-default-{}", std::process::id()));
+            std::env::temp_dir().join(format!("atum-session-default-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
         std::env::set_var(SESSION_ENV_VAR, "work");
         clear_explicit_session_for_test();
         std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, "/tmp/inherited.sock");
         let args = vec![
-            "herdr".to_string(),
+            "atum".to_string(),
             "--session".to_string(),
             DEFAULT_SESSION_NAME.to_string(),
             "workspace".to_string(),
@@ -918,14 +867,14 @@ mod tests {
 
         let cleaned = configure_from_args(&args).unwrap();
 
-        assert_eq!(cleaned, vec!["herdr", "workspace", "list"]);
+        assert_eq!(cleaned, vec!["atum", "workspace", "list"]);
         assert!(std::env::var(SESSION_ENV_VAR).is_err());
         assert!(explicit_session_requested());
         assert_eq!(
             active_api_socket_path(),
             config_home
                 .join(crate::config::app_dir_name())
-                .join("herdr.sock")
+                .join("atum.sock")
         );
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var(SESSION_ENV_VAR);
@@ -939,14 +888,14 @@ mod tests {
         std::env::set_var(SESSION_ENV_VAR, "env-session");
         EXPLICIT_SESSION_REQUESTED.store(true, Ordering::Relaxed);
         let args = vec![
-            "herdr".to_string(),
+            "atum".to_string(),
             "workspace".to_string(),
             "list".to_string(),
         ];
 
         let cleaned = configure_from_args(&args).unwrap();
 
-        assert_eq!(cleaned, vec!["herdr", "workspace", "list"]);
+        assert_eq!(cleaned, vec!["atum", "workspace", "list"]);
         assert_eq!(std::env::var(SESSION_ENV_VAR).as_deref(), Ok("env-session"));
         assert!(!explicit_session_requested());
         std::env::remove_var(SESSION_ENV_VAR);
@@ -956,27 +905,27 @@ mod tests {
     fn env_default_session_name_uses_default_path() {
         let _guard = env_lock().lock().unwrap();
         let config_home =
-            std::env::temp_dir().join(format!("herdr-env-session-default-{}", std::process::id()));
+            std::env::temp_dir().join(format!("atum-env-session-default-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
         std::env::set_var(SESSION_ENV_VAR, DEFAULT_SESSION_NAME);
         EXPLICIT_SESSION_REQUESTED.store(true, Ordering::Relaxed);
         let args = vec![
-            "herdr".to_string(),
+            "atum".to_string(),
             "workspace".to_string(),
             "list".to_string(),
         ];
 
         let cleaned = configure_from_args(&args).unwrap();
 
-        assert_eq!(cleaned, vec!["herdr", "workspace", "list"]);
+        assert_eq!(cleaned, vec!["atum", "workspace", "list"]);
         assert!(std::env::var(SESSION_ENV_VAR).is_err());
         assert!(!explicit_session_requested());
         assert_eq!(
             active_api_socket_path(),
             config_home
                 .join(crate::config::app_dir_name())
-                .join("herdr.sock")
+                .join("atum.sock")
         );
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var(SESSION_ENV_VAR);
@@ -1036,13 +985,13 @@ mod tests {
     #[test]
     fn active_restart_after_update_guidance_respects_socket_override() {
         let _guard = env_lock().lock().unwrap();
-        std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, "/tmp/custom-herdr.sock");
+        std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, "/tmp/custom-atum.sock");
         std::env::remove_var(SESSION_ENV_VAR);
         clear_explicit_session_for_test();
 
         assert_eq!(
             active_restart_after_update_guidance(),
-            "Stop the old server to use the new version.\nStopping exits pane processes.\nRun `ATUM_SOCKET_PATH=/tmp/custom-herdr.sock atum server stop`, then restart Atum with the same socket override."
+            "Stop the old server to use the new version.\nStopping exits pane processes.\nRun `ATUM_SOCKET_PATH=/tmp/custom-atum.sock atum server stop`, then restart Atum with the same socket override."
         );
 
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
@@ -1052,7 +1001,7 @@ mod tests {
     fn explicit_session_socket_ignores_inherited_socket_override() {
         let _guard = env_lock().lock().unwrap();
         let config_home =
-            std::env::temp_dir().join(format!("herdr-session-precedence-{}", std::process::id()));
+            std::env::temp_dir().join(format!("atum-session-precedence-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
         std::env::set_var(SESSION_ENV_VAR, "work");
         EXPLICIT_SESSION_REQUESTED.store(true, Ordering::Relaxed);
@@ -1066,7 +1015,7 @@ mod tests {
                 .join(crate::config::app_dir_name())
                 .join("sessions")
                 .join("work")
-                .join("herdr.sock")
+                .join("atum.sock")
         );
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var(SESSION_ENV_VAR);
@@ -1096,18 +1045,18 @@ mod tests {
         let _guard = env_lock().lock().unwrap();
         std::env::set_var(SESSION_ENV_VAR, "bad/name");
         clear_explicit_session_for_test();
-        std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, "/tmp/herdr.sock");
+        std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, "/tmp/atum.sock");
         let args = vec![
-            "herdr".to_string(),
+            "atum".to_string(),
             "workspace".to_string(),
             "list".to_string(),
         ];
 
         let cleaned = configure_from_args(&args).unwrap();
 
-        assert_eq!(cleaned, vec!["herdr", "workspace", "list"]);
+        assert_eq!(cleaned, vec!["atum", "workspace", "list"]);
         assert!(!explicit_session_requested());
-        assert_eq!(active_api_socket_path(), PathBuf::from("/tmp/herdr.sock"));
+        assert_eq!(active_api_socket_path(), PathBuf::from("/tmp/atum.sock"));
         assert_eq!(std::env::var(SESSION_ENV_VAR).as_deref(), Ok("bad/name"));
 
         std::env::remove_var(SESSION_ENV_VAR);
@@ -1190,7 +1139,7 @@ mod tests {
     fn list_sessions_skips_reserved_default_directory() {
         let _guard = env_lock().lock().unwrap();
         let config_home =
-            std::env::temp_dir().join(format!("herdr-session-list-{}", std::process::id()));
+            std::env::temp_dir().join(format!("atum-session-list-{}", std::process::id()));
         let sessions_dir = config_home
             .join(crate::config::app_dir_name())
             .join("sessions");

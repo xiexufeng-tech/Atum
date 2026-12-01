@@ -52,11 +52,11 @@ atum api schema --json
 
 ## 实现
 
-- 后台保留 Herdr 的 portable-pty、Ghostty VT 解析、智能体检测、持久化、SSH 桥接及插件机制。CLI、命名会话和按行分隔的 JSON API 共享服务端状态。
-- src/client/desktop 是原生显示和输入层。GPUI 直接绘制语义帧的单元格、光标和图片。客户端复用 Herdr 的布局、命中测试和交互状态，Ratatui 的内存缓冲区仍用于生成语义网格。
+- 后台通过 portable-pty 管理窗格的伪终端，通过 Ghostty VT 解析终端输出。后台还负责智能体检测、持久化、SSH 桥接和插件运行。CLI、命名会话和按行分隔的 JSON API 共享服务端状态。
+- src/client/desktop 是原生显示和输入层。GPUI 直接绘制语义帧的单元格、光标和图片。客户端负责布局、命中测试和交互状态。Ratatui 的内存缓冲区用于生成语义网格。
 - 原生输入经过与窗格相同的会话事件循环。窗口尺寸变化会更新 PTY。界面默认使用黑白灰。终端程序输出的 ANSI 颜色单独保留。
-- 插件和远端保持 Herdr 的协议与环境变量兼容性。Atum 使用自己的本地配置目录。当前源码构建通过重新构建更新。
+- 插件清单使用 `atum-plugin.toml`。插件和集成脚本通过 `ATUM_*` 环境变量读取窗格和会话信息。SSH 主机需要安装 Atum。当前源码构建通过重新构建更新。
 
 ## 来源
 
-Atum 基于 Herdr 0.9.5，源版本为 e8d7d970。上游来源和授权见项目根目录的 `LICENSE` 和 `NOTICE`。应用包的 `Contents/Resources/licenses` 包含依赖清单和许可证。
+上游来源和授权见项目根目录的 `LICENSE` 和 `NOTICE`。应用包的 `Contents/Resources/licenses` 包含依赖清单和许可证。

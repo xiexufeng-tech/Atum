@@ -17,8 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::Value;
 use support::{
-    cleanup_test_base, register_runtime_dir, register_spawned_herdr_pid,
-    unregister_spawned_herdr_pid,
+    cleanup_test_base, register_runtime_dir, register_spawned_atum_pid, unregister_spawned_atum_pid,
 };
 
 fn unique_test_dir() -> PathBuf {
@@ -27,20 +26,20 @@ fn unique_test_dir() -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     PathBuf::from(format!(
-        "/tmp/herdr-autodetect-test-{}-{nanos}",
+        "/tmp/atum-autodetect-test-{}-{nanos}",
         std::process::id()
     ))
 }
 
-struct SpawnedHerdr {
+struct SpawnedAtum {
     _master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
 }
 
-impl Drop for SpawnedHerdr {
+impl Drop for SpawnedAtum {
     fn drop(&mut self) {
         let pid = self.child.process_id();
-        support::stop_spawned_herdr(&mut *self.child);
+        support::stop_spawned_atum(&mut *self.child);
 
         if let Some(pid) = pid {
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -54,12 +53,12 @@ impl Drop for SpawnedHerdr {
                 thread::sleep(Duration::from_millis(20));
             }
 
-            unregister_spawned_herdr_pid(Some(pid));
+            unregister_spawned_atum_pid(Some(pid));
         }
     }
 }
 
-fn cleanup_spawned_herdr(spawned: SpawnedHerdr, base: PathBuf) {
+fn cleanup_spawned_atum(spawned: SpawnedAtum, base: PathBuf) {
     drop(spawned);
     cleanup_test_base(&base);
 }
@@ -87,15 +86,11 @@ fn spawn_server(
     runtime_dir: &Path,
     api_socket_path: &Path,
     _client_socket_path: &Path,
-) -> SpawnedHerdr {
-    fs::create_dir_all(config_home.join("herdr")).unwrap();
+) -> SpawnedAtum {
+    fs::create_dir_all(config_home.join("atum")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
     register_runtime_dir(runtime_dir);
-    fs::write(
-        config_home.join("herdr/config.toml"),
-        "onboarding = false\n",
-    )
-    .unwrap();
+    fs::write(config_home.join("atum/config.toml"), "onboarding = false\n").unwrap();
 
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -107,40 +102,36 @@ fn spawn_server(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_atum"));
-    support::isolate_herdr_test_process(&mut cmd);
+    support::isolate_atum_test_process(&mut cmd);
     cmd.arg("server");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
-    cmd.env("HERDR_SOCKET_PATH", api_socket_path);
-    cmd.env_remove("HERDR_CLIENT_SOCKET_PATH");
+    cmd.env("ATUM_SOCKET_PATH", api_socket_path);
+    cmd.env_remove("ATUM_CLIENT_SOCKET_PATH");
     cmd.env("SHELL", "/bin/sh");
-    cmd.env_remove("HERDR_ENV");
+    cmd.env_remove("ATUM_ENV");
 
     let child = pair.slave.spawn_command(cmd).unwrap();
-    register_spawned_herdr_pid(child.process_id());
+    register_spawned_atum_pid(child.process_id());
     drop(pair.slave);
 
-    SpawnedHerdr {
+    SpawnedAtum {
         _master: pair.master,
         child,
     }
 }
 
-/// Spawn `herdr` (no subcommand) — the auto-detect launch path.
-fn spawn_herdr_auto(
+/// Spawn `atum` (no subcommand) — the auto-detect launch path.
+fn spawn_atum_auto(
     config_home: &Path,
     runtime_dir: &Path,
     api_socket_path: &Path,
     _client_socket_path: &Path,
-) -> SpawnedHerdr {
-    fs::create_dir_all(config_home.join("herdr")).unwrap();
+) -> SpawnedAtum {
+    fs::create_dir_all(config_home.join("atum")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
     register_runtime_dir(runtime_dir);
-    fs::write(
-        config_home.join("herdr/config.toml"),
-        "onboarding = false\n",
-    )
-    .unwrap();
+    fs::write(config_home.join("atum/config.toml"), "onboarding = false\n").unwrap();
 
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -153,20 +144,20 @@ fn spawn_herdr_auto(
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_atum"));
     cmd.arg("--terminal");
-    support::isolate_herdr_test_process(&mut cmd);
+    support::isolate_atum_test_process(&mut cmd);
     // No subcommand → auto-detect launch.
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
-    cmd.env("HERDR_SOCKET_PATH", api_socket_path);
-    cmd.env_remove("HERDR_CLIENT_SOCKET_PATH");
+    cmd.env("ATUM_SOCKET_PATH", api_socket_path);
+    cmd.env_remove("ATUM_CLIENT_SOCKET_PATH");
     cmd.env("SHELL", "/bin/sh");
-    cmd.env_remove("HERDR_ENV");
+    cmd.env_remove("ATUM_ENV");
 
     let child = pair.slave.spawn_command(cmd).unwrap();
-    register_spawned_herdr_pid(child.process_id());
+    register_spawned_atum_pid(child.process_id());
     drop(pair.slave);
 
-    SpawnedHerdr {
+    SpawnedAtum {
         _master: pair.master,
         child,
     }
@@ -206,7 +197,7 @@ fn wait_for_log_contains(path: &Path, needle: &str, timeout: Duration) {
 fn run_cli(socket_path: &Path, args: &[&str]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_atum"));
     command.args(args);
-    command.env("HERDR_SOCKET_PATH", socket_path);
+    command.env("ATUM_SOCKET_PATH", socket_path);
     command.output().unwrap()
 }
 
@@ -264,14 +255,14 @@ fn session_attach_without_terminal_leaves_no_session() {
             .args(args)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("XDG_RUNTIME_DIR", &runtime_dir)
-            .env_remove("HERDR_CONFIG_PATH")
-            .env_remove("HERDR_ENV")
-            .env_remove("HERDR_SESSION")
-            .env_remove("HERDR_SOCKET_PATH")
-            .env_remove("HERDR_CLIENT_SOCKET_PATH")
-            .env_remove("HERDR_WORKSPACE_ID")
-            .env_remove("HERDR_TAB_ID")
-            .env_remove("HERDR_PANE_ID");
+            .env_remove("ATUM_CONFIG_PATH")
+            .env_remove("ATUM_ENV")
+            .env_remove("ATUM_SESSION")
+            .env_remove("ATUM_SOCKET_PATH")
+            .env_remove("ATUM_CLIENT_SOCKET_PATH")
+            .env_remove("ATUM_WORKSPACE_ID")
+            .env_remove("ATUM_TAB_ID")
+            .env_remove("ATUM_PANE_ID");
         // Piped stdio alone can still leave /dev/tty usable. Match noninteractive
         // SSH by detaching the child from the test runner's controlling terminal.
         unsafe {
@@ -308,7 +299,7 @@ fn session_attach_without_terminal_leaves_no_session() {
     assert_eq!(before.stdout, after.stdout, "session inventory changed");
 }
 
-/// Running `herdr` with no server present starts a server
+/// Running `atum` with no server present starts a server
 /// and attaches as client.
 #[test]
 fn auto_detect_no_server_spawns_server_and_attaches() {
@@ -316,8 +307,8 @@ fn auto_detect_no_server_spawns_server_and_attaches() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("herdr.sock");
-    let client_socket = runtime_dir.join("herdr-client.sock");
+    let api_socket = runtime_dir.join("atum.sock");
+    let client_socket = runtime_dir.join("atum-client.sock");
 
     // Ensure no server is running initially.
     assert!(
@@ -329,8 +320,8 @@ fn auto_detect_no_server_spawns_server_and_attaches() {
         "client socket should not exist initially"
     );
 
-    // Run `herdr` (no subcommand) — should auto-detect, spawn server, attach as client.
-    let herdr = spawn_herdr_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
+    // Run `atum` (no subcommand) — should auto-detect, spawn server, attach as client.
+    let atum = spawn_atum_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
 
     // Wait for both sockets to appear (server was spawned).
     wait_for_socket(&api_socket, Duration::from_secs(10));
@@ -348,16 +339,16 @@ fn auto_detect_no_server_spawns_server_and_attaches() {
         .expect("should connect to client socket (server is listening)");
 
     // Verify the client process is running.
-    let client_pid = herdr.child.process_id().expect("client should have PID");
+    let client_pid = atum.child.process_id().expect("client should have PID");
     assert!(
         process_exists(client_pid),
         "client process should be running"
     );
 
-    cleanup_spawned_herdr(herdr, base);
+    cleanup_spawned_atum(atum, base);
 }
 
-/// Running `herdr` with a server already running attaches
+/// Running `atum` with a server already running attaches
 /// as client directly (no second server).
 #[test]
 fn auto_detect_server_running_attaches_directly() {
@@ -365,8 +356,8 @@ fn auto_detect_server_running_attaches_directly() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("herdr.sock");
-    let client_socket = runtime_dir.join("herdr-client.sock");
+    let api_socket = runtime_dir.join("atum.sock");
+    let client_socket = runtime_dir.join("atum-client.sock");
 
     // Start a server explicitly.
     let server = spawn_server(&config_home, &runtime_dir, &api_socket, &client_socket);
@@ -378,8 +369,8 @@ fn auto_detect_server_running_attaches_directly() {
     // Verify server is running.
     assert!(process_exists(server_pid), "server should be running");
 
-    // Run `herdr` (no subcommand) — should detect the running server and attach.
-    let client = spawn_herdr_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
+    // Run `atum` (no subcommand) — should detect the running server and attach.
+    let client = spawn_atum_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
 
     // Wait a moment for the client to attach.
     thread::sleep(Duration::from_millis(500));
@@ -404,12 +395,12 @@ fn auto_detect_server_running_attaches_directly() {
         "API should still respond to ping: {response}"
     );
 
-    cleanup_spawned_herdr(client, PathBuf::from("/nonexistent"));
-    cleanup_spawned_herdr(server, base);
+    cleanup_spawned_atum(client, PathBuf::from("/nonexistent"));
+    cleanup_spawned_atum(server, base);
 }
 
 /// Socket path resolution is consistent between server and client.
-/// Both derive the client socket from the `HERDR_SOCKET_PATH` override,
+/// Both derive the client socket from the `ATUM_SOCKET_PATH` override,
 /// so overriding the API socket keeps both endpoints aligned.
 #[test]
 fn auto_detect_socket_path_consistency() {
@@ -417,11 +408,11 @@ fn auto_detect_socket_path_consistency() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("herdr.sock");
-    let client_socket = runtime_dir.join("herdr-client.sock");
+    let api_socket = runtime_dir.join("atum.sock");
+    let client_socket = runtime_dir.join("atum-client.sock");
 
-    // Run `herdr` with custom socket paths.
-    let herdr = spawn_herdr_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
+    // Run `atum` with custom socket paths.
+    let atum = spawn_atum_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
 
     // Wait for both sockets to appear at the custom paths.
     wait_for_socket(&api_socket, Duration::from_secs(10));
@@ -449,7 +440,7 @@ fn auto_detect_socket_path_consistency() {
     let _stream = UnixStream::connect(&client_socket)
         .expect("should connect to client socket at custom path");
 
-    cleanup_spawned_herdr(herdr, base);
+    cleanup_spawned_atum(atum, base);
 }
 
 /// CLI subcommands work through the server's JSON API socket.
@@ -459,15 +450,15 @@ fn cli_subcommands_work_through_server() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("herdr.sock");
-    let client_socket = runtime_dir.join("herdr-client.sock");
+    let api_socket = runtime_dir.join("atum.sock");
+    let client_socket = runtime_dir.join("atum-client.sock");
 
     // Start a server.
     let server = spawn_server(&config_home, &runtime_dir, &api_socket, &client_socket);
     wait_for_socket(&api_socket, Duration::from_secs(10));
     wait_for_socket(&client_socket, Duration::from_secs(10));
 
-    // Test `herdr workspace list` through the server's API socket.
+    // Test `atum workspace list` through the server's API socket.
     let output = run_cli(&api_socket, &["workspace", "list"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -481,7 +472,7 @@ fn cli_subcommands_work_through_server() {
         "workspace list output should contain 'result': {stdout}"
     );
 
-    // Test `herdr pane list` through the server's API socket.
+    // Test `atum pane list` through the server's API socket.
     let output = run_cli(&api_socket, &["pane", "list"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -494,22 +485,22 @@ fn cli_subcommands_work_through_server() {
         "pane list output should contain 'result': {stdout}"
     );
 
-    cleanup_spawned_herdr(server, base);
+    cleanup_spawned_atum(server, base);
 }
 
 /// Verify that the server spawned by auto-detect
-/// persists after the client exits, and a new `herdr` can reattach.
+/// persists after the client exits, and a new `atum` can reattach.
 #[test]
 fn auto_detect_server_persists_and_reattaches() {
     let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("herdr.sock");
-    let client_socket = runtime_dir.join("herdr-client.sock");
+    let api_socket = runtime_dir.join("atum.sock");
+    let client_socket = runtime_dir.join("atum-client.sock");
 
-    // Run `herdr` — auto-detect spawns server + attaches client.
-    let mut client1 = spawn_herdr_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
+    // Run `atum` — auto-detect spawns server + attaches client.
+    let mut client1 = spawn_atum_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
     wait_for_socket(&api_socket, Duration::from_secs(10));
     wait_for_socket(&client_socket, Duration::from_secs(10));
 
@@ -543,8 +534,8 @@ fn auto_detect_server_persists_and_reattaches() {
         "client socket should still exist after client exit"
     );
 
-    // Run `herdr` again — should detect the running server and reattach.
-    let client2 = spawn_herdr_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
+    // Run `atum` again — should detect the running server and reattach.
+    let client2 = spawn_atum_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
     thread::sleep(Duration::from_millis(500));
 
     // Verify the new client is running.
@@ -561,7 +552,7 @@ fn auto_detect_server_persists_and_reattaches() {
         "API should still respond after reattach: {response}"
     );
 
-    cleanup_spawned_herdr(client2, PathBuf::from("/nonexistent"));
+    cleanup_spawned_atum(client2, PathBuf::from("/nonexistent"));
     cleanup_test_base(&base);
 }
 
@@ -574,15 +565,15 @@ fn auto_detect_default_socket_path_from_config_dir() {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
 
-    // Don't set HERDR_SOCKET_PATH or HERDR_CLIENT_SOCKET_PATH.
+    // Don't set ATUM_SOCKET_PATH or ATUM_CLIENT_SOCKET_PATH.
     // The default paths should come from the app config directory, not XDG_RUNTIME_DIR.
     let app_dir_name = if cfg!(debug_assertions) {
         "atum-dev"
     } else {
         "atum"
     };
-    let api_socket = config_home.join(app_dir_name).join("herdr.sock");
-    let client_socket = config_home.join(app_dir_name).join("herdr-client.sock");
+    let api_socket = config_home.join(app_dir_name).join("atum.sock");
+    let client_socket = config_home.join(app_dir_name).join("atum-client.sock");
 
     // Spawn server with XDG_RUNTIME_DIR set to a different directory to prove it is ignored.
     fs::create_dir_all(config_home.join(app_dir_name)).unwrap();
@@ -604,20 +595,20 @@ fn auto_detect_default_socket_path_from_config_dir() {
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_atum"));
-    support::isolate_herdr_test_process(&mut cmd);
+    support::isolate_atum_test_process(&mut cmd);
     cmd.arg("server");
     cmd.env("XDG_CONFIG_HOME", &config_home);
     cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
     cmd.env("SHELL", "/bin/sh");
-    cmd.env_remove("HERDR_ENV");
+    cmd.env_remove("ATUM_ENV");
     // Explicitly remove socket overrides to test default path resolution.
-    cmd.env_remove("HERDR_SOCKET_PATH");
-    cmd.env_remove("HERDR_CLIENT_SOCKET_PATH");
+    cmd.env_remove("ATUM_SOCKET_PATH");
+    cmd.env_remove("ATUM_CLIENT_SOCKET_PATH");
 
     let child = pair.slave.spawn_command(cmd).unwrap();
-    register_spawned_herdr_pid(child.process_id());
+    register_spawned_atum_pid(child.process_id());
     drop(pair.slave);
-    let server = SpawnedHerdr {
+    let server = SpawnedAtum {
         _master: pair.master,
         child,
     };
@@ -640,7 +631,7 @@ fn auto_detect_default_socket_path_from_config_dir() {
         "API should respond at config-dir path: {response}"
     );
 
-    cleanup_spawned_herdr(server, base);
+    cleanup_spawned_atum(server, base);
 }
 
 #[test]
@@ -649,10 +640,10 @@ fn auto_detect_writes_client_and_server_logs_to_separate_files() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("herdr.sock");
-    let client_socket = runtime_dir.join("herdr-client.sock");
+    let api_socket = runtime_dir.join("atum.sock");
+    let client_socket = runtime_dir.join("atum-client.sock");
 
-    let spawned = spawn_herdr_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
+    let spawned = spawn_atum_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
     wait_for_socket(&api_socket, Duration::from_secs(10));
     wait_for_socket(&client_socket, Duration::from_secs(10));
 
@@ -662,9 +653,9 @@ fn auto_detect_writes_client_and_server_logs_to_separate_files() {
         "atum"
     };
     let log_dir = config_home.join(app_dir_name);
-    let client_log = log_dir.join("herdr-client.log");
-    let server_log = log_dir.join("herdr-server.log");
-    let monolith_log = log_dir.join("herdr.log");
+    let client_log = log_dir.join("atum-client.log");
+    let server_log = log_dir.join("atum-server.log");
+    let monolith_log = log_dir.join("atum.log");
 
     wait_for_log_contains(
         &client_log,
@@ -680,10 +671,10 @@ fn auto_detect_writes_client_and_server_logs_to_separate_files() {
     let monolith_content = fs::read_to_string(&monolith_log).unwrap_or_default();
     assert!(
         !monolith_content.contains("subsystem=\"client\""),
-        "persistent client logs should not land in herdr.log: {monolith_content}"
+        "persistent client logs should not land in atum.log: {monolith_content}"
     );
 
-    cleanup_spawned_herdr(spawned, base);
+    cleanup_spawned_atum(spawned, base);
 }
 
 #[test]
@@ -692,8 +683,8 @@ fn auto_detect_respects_nested_guard_before_auto_attach() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("herdr.sock");
-    let client_socket = runtime_dir.join("herdr-client.sock");
+    let api_socket = runtime_dir.join("atum.sock");
+    let client_socket = runtime_dir.join("atum-client.sock");
 
     let server = spawn_server(&config_home, &runtime_dir, &api_socket, &client_socket);
     wait_for_socket(&api_socket, Duration::from_secs(10));
@@ -716,9 +707,9 @@ fn auto_detect_respects_nested_guard_before_auto_attach() {
     let output = Command::new(env!("CARGO_BIN_EXE_atum"))
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_RUNTIME_DIR", &runtime_dir)
-        .env("HERDR_SOCKET_PATH", &api_socket)
-        .env_remove("HERDR_CLIENT_SOCKET_PATH")
-        .env("HERDR_ENV", "1")
+        .env("ATUM_SOCKET_PATH", &api_socket)
+        .env_remove("ATUM_CLIENT_SOCKET_PATH")
+        .env("ATUM_ENV", "1")
         .output()
         .unwrap();
 
@@ -728,7 +719,7 @@ fn auto_detect_respects_nested_guard_before_auto_attach() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("nested herdr is disabled by default"),
+        stderr.contains("nested atum is disabled by default"),
         "stderr should mention nested-launch guard: {stderr}"
     );
 
@@ -750,5 +741,5 @@ fn auto_detect_respects_nested_guard_before_auto_attach() {
         "nested launch should not auto-attach or mutate server state"
     );
 
-    cleanup_spawned_herdr(server, base);
+    cleanup_spawned_atum(server, base);
 }

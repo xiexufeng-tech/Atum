@@ -240,9 +240,7 @@ fn server_live_handoff(args: &[String]) -> std::io::Result<i32> {
 
     eprintln!(
         "live handoff complete; server log: {}",
-        crate::session::data_dir()
-            .join("herdr-server.log")
-            .display()
+        crate::session::data_dir().join("atum-server.log").display()
     );
     Ok(0)
 }
@@ -264,7 +262,9 @@ fn print_server_help() {
     eprintln!("  atum server live-handoff   hand off live panes to a new local server");
     eprintln!("  atum server reload-config  reload config.toml in the running server");
     eprintln!("  atum server agent-manifests [--json]  show agent detection manifest status");
-    eprintln!("  atum server update-agent-manifests [--json]  fetch and reload agent detection manifests");
+    eprintln!(
+        "  atum server update-agent-manifests [--json]  fetch and reload agent detection manifests"
+    );
     eprintln!("  atum server reload-agent-manifests  reload agent detection manifests in the running server");
 }
 
@@ -376,7 +376,7 @@ mod tests {
     fn live_handoff_params_parse_remote_update_fields() {
         let args = vec![
             "--import-exe".to_string(),
-            "/home/me/.local/bin/herdr".to_string(),
+            "/home/me/.local/bin/atum".to_string(),
             "--expected-protocol=9".to_string(),
             "--expected-version".to_string(),
             "0.6.2".to_string(),
@@ -386,7 +386,7 @@ mod tests {
 
         assert_eq!(
             params.import_exe.as_deref(),
-            Some("/home/me/.local/bin/herdr")
+            Some("/home/me/.local/bin/atum")
         );
         assert_eq!(params.expected_protocol, Some(9));
         assert_eq!(params.expected_version.as_deref(), Some("0.6.2"));

@@ -7,7 +7,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use super::attach::{find_installed_remote_herdr, RemoteSsh, SshStdioBridge};
+use super::attach::{find_installed_remote_atum, RemoteSsh, SshStdioBridge};
 
 pub(crate) struct SavedSshBridge {
     _bridge: SshStdioBridge,
@@ -27,15 +27,15 @@ pub(crate) fn connect_saved_ssh(
     let mut ssh = validated_saved_ssh(profile_id, target, session)?;
     ssh.cancelled = Arc::clone(&cancelled);
     ssh.prepare_shared_transport()?;
-    let remote_herdr = find_installed_remote_herdr(&ssh)?;
-    let metadata = remote_herdr.machine_metadata();
+    let remote_atum = find_installed_remote_atum(&ssh)?;
+    let metadata = remote_atum.machine_metadata();
     if cancelled.load(Ordering::Acquire) {
         return Err(super::process::cancelled());
     }
     let path = saved_bridge_path(profile_id);
     let bridge = SshStdioBridge::start(
         target.to_owned(),
-        remote_herdr,
+        remote_atum,
         path.clone(),
         session.to_owned(),
         ssh.options(),
@@ -97,12 +97,8 @@ impl SavedSshApiBridge {
         };
         let command = super::attach::cached_remote_api_command(&metadata, session);
         let path = crate::platform::remote_bridge_endpoint_path(
-            &format!("herdr-api-ssh-{}-{profile_id}.sock", std::process::id()),
-            &format!(
-                "herdr-api-{}-{}.sock",
-                std::process::id(),
-                &profile_id[..16]
-            ),
+            &format!("atum-api-ssh-{}-{profile_id}.sock", std::process::id()),
+            &format!("atum-api-{}-{}.sock", std::process::id(), &profile_id[..16]),
         );
         let bridge = SshStdioBridge::start_command(
             target.to_owned(),
@@ -182,8 +178,8 @@ pub(crate) fn saved_ssh_failure_needs_attention(error: &io::Error) -> bool {
 
 fn saved_bridge_path(profile_id: &str) -> PathBuf {
     let pid = std::process::id();
-    let readable = format!("herdr-ssh-{pid}-{profile_id}.sock");
-    let short = format!("herdr-s-{pid}-{}.sock", &profile_id[..16]);
+    let readable = format!("atum-ssh-{pid}-{profile_id}.sock");
+    let short = format!("atum-s-{pid}-{}.sock", &profile_id[..16]);
     crate::platform::remote_bridge_endpoint_path(&readable, &short)
 }
 
@@ -240,7 +236,7 @@ mod tests {
         for message in [
             "Permission denied (publickey)",
             "Host key verification failed",
-            "matching Herdr is not ready; install or update",
+            "matching Atum is not ready; install or update",
             "handshake rejected",
         ] {
             assert!(saved_ssh_failure_needs_attention(&io::Error::other(

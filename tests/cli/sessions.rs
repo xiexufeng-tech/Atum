@@ -133,7 +133,7 @@ fn named_sessions_use_separate_servers_and_workspace_state() {
     assert!(alpha_session["socket_path"]
         .as_str()
         .unwrap()
-        .ends_with("/sessions/alpha/herdr.sock"));
+        .ends_with("/sessions/alpha/atum.sock"));
     assert!(beta_session["session_dir"]
         .as_str()
         .unwrap()
@@ -237,10 +237,10 @@ fn dead_server_cli_reports_one_session_aware_json_line() {
         .args(["workspace", "create"])
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_RUNTIME_DIR", &runtime_dir)
-        .env("HERDR_SOCKET_PATH", &stale_socket)
-        .env("HERDR_SESSION", "unrelated")
-        .env_remove("HERDR_CLIENT_SOCKET_PATH")
-        .env_remove("HERDR_ENV")
+        .env("ATUM_SOCKET_PATH", &stale_socket)
+        .env("ATUM_SESSION", "unrelated")
+        .env_remove("ATUM_CLIENT_SOCKET_PATH")
+        .env_remove("ATUM_ENV")
         .output()
         .unwrap();
     assert_server_not_running(stale, &stale_socket, "atum");
@@ -260,7 +260,7 @@ fn integration_commands_run_locally_when_server_is_missing() {
     register_runtime_dir(&runtime_dir);
     let missing_socket = runtime_dir.join("missing.sock");
 
-    let expected_extension = extensions_dir.join("herdr-agent-state.ts");
+    let expected_extension = extensions_dir.join("atum-agent-state.ts");
     assert!(
         !expected_extension.exists(),
         "test setup should start without extension file"
@@ -268,7 +268,7 @@ fn integration_commands_run_locally_when_server_is_missing() {
 
     let workspace_list = Command::new(env!("CARGO_BIN_EXE_atum"))
         .args(["workspace", "list"])
-        .env("HERDR_SOCKET_PATH", &missing_socket)
+        .env("ATUM_SOCKET_PATH", &missing_socket)
         .env("HOME", &home_dir)
         .output()
         .unwrap();
@@ -276,7 +276,7 @@ fn integration_commands_run_locally_when_server_is_missing() {
 
     let integration_install = Command::new(env!("CARGO_BIN_EXE_atum"))
         .args(["integration", "install", "pi"])
-        .env("HERDR_SOCKET_PATH", &missing_socket)
+        .env("ATUM_SOCKET_PATH", &missing_socket)
         .env("HOME", &home_dir)
         .output()
         .unwrap();
@@ -288,7 +288,7 @@ fn integration_commands_run_locally_when_server_is_missing() {
 
     let integration_status = Command::new(env!("CARGO_BIN_EXE_atum"))
         .args(["integration", "status"])
-        .env("HERDR_SOCKET_PATH", &missing_socket)
+        .env("ATUM_SOCKET_PATH", &missing_socket)
         .env("HOME", &home_dir)
         .output()
         .unwrap();
@@ -299,7 +299,7 @@ fn integration_commands_run_locally_when_server_is_missing() {
 
     let integration_uninstall = Command::new(env!("CARGO_BIN_EXE_atum"))
         .args(["integration", "uninstall", "pi"])
-        .env("HERDR_SOCKET_PATH", &missing_socket)
+        .env("ATUM_SOCKET_PATH", &missing_socket)
         .env("HOME", &home_dir)
         .output()
         .unwrap();
@@ -319,8 +319,8 @@ fn integration_status_outdated_only_prints_action_for_legacy_install() {
     let extensions_dir = home_dir.join(".pi/agent/extensions");
     fs::create_dir_all(&extensions_dir).unwrap();
     fs::write(
-        extensions_dir.join("herdr-agent-state.ts"),
-        "// legacy herdr integration\n",
+        extensions_dir.join("atum-agent-state.ts"),
+        "// legacy atum integration\n",
     )
     .unwrap();
 
@@ -331,7 +331,7 @@ fn integration_status_outdated_only_prints_action_for_legacy_install() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_atum"))
         .args(["integration", "status", "--outdated-only"])
-        .env("HERDR_SOCKET_PATH", &missing_socket)
+        .env("ATUM_SOCKET_PATH", &missing_socket)
         .env("HOME", &home_dir)
         .output()
         .unwrap();
@@ -339,8 +339,8 @@ fn integration_status_outdated_only_prints_action_for_legacy_install() {
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("installed herdr integrations need updating"));
-    assert!(stderr.contains("herdr integration install pi"));
+    assert!(stderr.contains("installed atum integrations need updating"));
+    assert!(stderr.contains("atum integration install pi"));
 
     cleanup_test_base(&base);
 }
@@ -357,7 +357,7 @@ fn integration_status_rejects_unknown_flags() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_atum"))
         .args(["integration", "status", "--wat"])
-        .env("HERDR_SOCKET_PATH", &missing_socket)
+        .env("ATUM_SOCKET_PATH", &missing_socket)
         .env("HOME", &home_dir)
         .output()
         .unwrap();
@@ -372,9 +372,9 @@ fn status_commands_report_client_and_server_versions() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let socket_path = runtime_dir.join("herdr.sock");
+    let socket_path = runtime_dir.join("atum.sock");
 
-    let herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    let atum = spawn_atum(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let full = run_cli(&socket_path, &["status"]);
@@ -489,7 +489,7 @@ fn status_commands_report_client_and_server_versions() {
         .as_str()
         .is_some_and(|path| !path.is_empty()));
 
-    cleanup_spawned_herdr(herdr, base);
+    cleanup_spawned_atum(atum, base);
 }
 
 #[test]
@@ -534,10 +534,10 @@ fn server_stop_command_shuts_down_running_server() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let socket_path = runtime_dir.join("herdr.sock");
-    let client_socket = runtime_dir.join("herdr-client.sock");
+    let socket_path = runtime_dir.join("atum.sock");
+    let client_socket = runtime_dir.join("atum-client.sock");
 
-    let mut herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    let mut atum = spawn_atum(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
     wait_for_socket(&client_socket, Duration::from_secs(5));
 
@@ -561,12 +561,12 @@ fn server_stop_command_shuts_down_running_server() {
         "client socket should be removed or stale before server stop returns"
     );
 
-    let pid = herdr.child.process_id();
-    let exit_status = herdr.child.wait().unwrap();
-    unregister_spawned_herdr_pid(pid);
+    let pid = atum.child.process_id();
+    let exit_status = atum.child.wait().unwrap();
+    unregister_spawned_atum_pid(pid);
     assert!(exit_status.success(), "server stop should exit cleanly");
 
-    cleanup_spawned_herdr(herdr, base);
+    cleanup_spawned_atum(atum, base);
 }
 
 #[test]
@@ -574,11 +574,11 @@ fn server_stop_then_restart_restores_pane_history() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let socket_path = runtime_dir.join("herdr.sock");
-    let client_socket = runtime_dir.join("herdr-client.sock");
+    let socket_path = runtime_dir.join("atum.sock");
+    let client_socket = runtime_dir.join("atum-client.sock");
     let marker = "PERSISTED_HISTORY_AFTER_STOP";
 
-    let mut herdr = spawn_herdr_with_pane_history(&config_home, &runtime_dir, &socket_path);
+    let mut atum = spawn_atum_with_pane_history(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
     wait_for_socket(&client_socket, Duration::from_secs(5));
 
@@ -620,13 +620,13 @@ fn server_stop_then_restart_restores_pane_history() {
         String::from_utf8_lossy(&stopped.stderr)
     );
 
-    let pid = herdr.child.process_id();
-    let exit_status = herdr.child.wait().unwrap();
-    unregister_spawned_herdr_pid(pid);
+    let pid = atum.child.process_id();
+    let exit_status = atum.child.wait().unwrap();
+    unregister_spawned_atum_pid(pid);
     assert!(exit_status.success(), "server stop should exit cleanly");
-    drop(herdr);
+    drop(atum);
 
-    let restarted = spawn_herdr_with_pane_history(&config_home, &runtime_dir, &socket_path);
+    let restarted = spawn_atum_with_pane_history(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
     wait_for_socket(&client_socket, Duration::from_secs(5));
 
@@ -658,7 +658,7 @@ fn server_stop_then_restart_restores_pane_history() {
         "restarted server should restore saved pane history"
     );
 
-    cleanup_spawned_herdr(restarted, base);
+    cleanup_spawned_atum(restarted, base);
 }
 
 #[test]
@@ -666,7 +666,7 @@ fn unloaded_session_survives_autosave_and_shutdown_when_recovery_is_blocked() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let socket_path = runtime_dir.join("herdr.sock");
+    let socket_path = runtime_dir.join("atum.sock");
     let data_dir = config_home.join(app_dir_name());
     fs::create_dir_all(&data_dir).unwrap();
     let session_path = data_dir.join("session.json");
@@ -674,7 +674,7 @@ fn unloaded_session_survives_autosave_and_shutdown_when_recovery_is_blocked() {
     fs::write(&session_path, original).unwrap();
     fs::write(data_dir.join("session-backups"), b"blocks recovery").unwrap();
 
-    let mut herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    let mut atum = spawn_atum(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
     run_cli_json(
         &socket_path,
@@ -684,18 +684,18 @@ fn unloaded_session_survives_autosave_and_shutdown_when_recovery_is_blocked() {
         Duration::from_secs(10),
         Duration::from_millis(25),
         || {
-            fs::read_to_string(data_dir.join("herdr-server.log"))
+            fs::read_to_string(data_dir.join("atum-server.log"))
                 .is_ok_and(|log| log.contains("event=\"persist.save\""))
         }
     ));
     assert_eq!(fs::read(&session_path).unwrap(), original);
 
     assert!(run_cli(&socket_path, &["server", "stop"]).status.success());
-    let pid = herdr.child.process_id();
-    assert!(herdr.child.wait().unwrap().success());
-    unregister_spawned_herdr_pid(pid);
+    let pid = atum.child.process_id();
+    assert!(atum.child.wait().unwrap().success());
+    unregister_spawned_atum_pid(pid);
     assert_eq!(fs::read(&session_path).unwrap(), original);
-    cleanup_spawned_herdr(herdr, base);
+    cleanup_spawned_atum(atum, base);
 }
 
 #[test]
@@ -703,15 +703,15 @@ fn session_appearing_after_startup_is_preserved_before_autosave() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let socket_path = runtime_dir.join("herdr.sock");
+    let socket_path = runtime_dir.join("atum.sock");
     let data_dir = config_home.join(app_dir_name());
-    let herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    let atum = spawn_atum(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
     // The API socket binds before restore; a read-only App request waits for it.
     let ready = run_cli_json(&socket_path, &["workspace", "list"]);
     assert_eq!(ready["result"]["workspaces"], serde_json::json!([]));
     // The server has already evaluated restore, but has not created any layout.
-    let original = include_bytes!("../fixtures/session/current-herdr-session.json");
+    let original = include_bytes!("../fixtures/session/current-atum-session.json");
     fs::write(data_dir.join("session.json"), original).unwrap();
     run_cli_json(
         &socket_path,
@@ -721,7 +721,7 @@ fn session_appearing_after_startup_is_preserved_before_autosave() {
         Duration::from_secs(10),
         Duration::from_millis(25),
         || {
-            fs::read_to_string(data_dir.join("herdr-server.log"))
+            fs::read_to_string(data_dir.join("atum-server.log"))
                 .is_ok_and(|log| log.contains("event=\"persist.save\""))
         }
     ));
@@ -730,7 +730,7 @@ fn session_appearing_after_startup_is_preserved_before_autosave() {
         .map(|entry| fs::read(entry.unwrap().path()).unwrap())
         .collect();
     assert_eq!(backups, vec![original.to_vec()]);
-    cleanup_spawned_herdr(herdr, base);
+    cleanup_spawned_atum(atum, base);
 }
 
 #[test]
@@ -738,23 +738,23 @@ fn server_start_restores_legacy_session_through_api_identity() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
-    let socket_path = runtime_dir.join("herdr.sock");
-    let client_socket = runtime_dir.join("herdr-client.sock");
+    let socket_path = runtime_dir.join("atum.sock");
+    let client_socket = runtime_dir.join("atum-client.sock");
     let data_dir = config_home.join(app_dir_name());
     let pion_cwd = base.join("legacy-pion");
-    let herdr_cwd = base.join("legacy-herdr");
+    let atum_cwd = base.join("legacy-atum");
 
     fs::create_dir_all(&pion_cwd).unwrap();
-    fs::create_dir_all(&herdr_cwd).unwrap();
+    fs::create_dir_all(&atum_cwd).unwrap();
     fs::create_dir_all(&data_dir).unwrap();
     let pion_cwd = pion_cwd.to_str().expect("test cwd should be UTF-8");
-    let herdr_cwd = herdr_cwd.to_str().expect("test cwd should be UTF-8");
+    let atum_cwd = atum_cwd.to_str().expect("test cwd should be UTF-8");
     let legacy_session = include_str!("../fixtures/session/legacy-pre-tabs-v2.json")
         .replace("/tmp/pion", pion_cwd)
-        .replace("/tmp/herdr", herdr_cwd);
+        .replace("/tmp/atum", atum_cwd);
     fs::write(data_dir.join("session.json"), legacy_session).unwrap();
 
-    let herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    let atum = spawn_atum(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
     wait_for_socket(&client_socket, Duration::from_secs(5));
 
@@ -795,7 +795,7 @@ fn server_start_restores_legacy_session_through_api_identity() {
     assert!(panes.iter().any(|pane| {
         pane["pane_id"] == focused_pane_id
             && pane["tab_id"] == format!("{workspace_id}:t1")
-            && pane["cwd"] == herdr_cwd
+            && pane["cwd"] == atum_cwd
             && pane["focused"] == true
     }));
 
@@ -829,5 +829,5 @@ fn server_start_restores_legacy_session_through_api_identity() {
     assert_eq!(agents[0]["agent"], "pi");
     assert_eq!(agents[0]["agent_status"], "working");
 
-    cleanup_spawned_herdr(herdr, base);
+    cleanup_spawned_atum(atum, base);
 }

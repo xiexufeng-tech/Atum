@@ -47,10 +47,10 @@ const TERMINAL_SESSION_CONTROL_USAGE: &str =
     "usage: atum terminal session control <target> [--takeover] [--cols N] [--rows N]";
 pub(crate) const AGENT_HELP_FOOTER: &str = concat!(
     "Are you an AI? Use these resources ONLY IF your task specifically asks you to:\n",
-    "  Control Herdr panes, agents, or workspaces:\n",
-    "    SKIP if a Herdr skill is already in your context. Otherwise run: atum --skill\n",
-    "  Help a human understand or set up Herdr, or debug a problem with it:\n",
-    "    read the source and docs: https://github.com/herdrdev/herdr",
+    "  Control Atum panes, agents, or workspaces:\n",
+    "    SKIP if a Atum skill is already in your context. Otherwise run: atum --skill\n",
+    "  Help a human understand or set up Atum, or debug a problem with it:\n",
+    "    read the source and docs: https://github.com/xiexufeng-tech/Atum",
 );
 
 pub(crate) fn parse_token_assignment(raw: &str) -> Result<(String, Option<String>), String> {
@@ -220,7 +220,7 @@ fn channel_set(args: &[String]) -> std::io::Result<i32> {
     }
     std::fs::write(&path, updated)?;
     println!(
-        "Herdr update channel set to {channel} in {}.",
+        "Atum update channel set to {channel} in {}.",
         path.display()
     );
 
@@ -398,8 +398,8 @@ fn config_reset_keys(args: &[String]) -> std::io::Result<i32> {
         "Removed [keys], [keys.indexed], and [[keys.command]] from {}.",
         path.display()
     );
-    println!("Built-in v2 keybindings will apply after Herdr restarts or reloads config.");
-    println!("If a Herdr server is running, run `atum server reload-config` to apply this now.");
+    println!("Built-in v2 keybindings will apply after Atum restarts or reloads config.");
+    println!("If a Atum server is running, run `atum server reload-config` to apply this now.");
     println!(
         "To restore: cp {} {}",
         backup_path.display(),
@@ -1063,15 +1063,15 @@ mod tests {
     #[test]
     fn parse_env_assignment_accepts_empty_values() {
         assert_eq!(
-            super::parse_env_assignment("HERDR_ROLE=").unwrap(),
-            ("HERDR_ROLE".to_string(), String::new())
+            super::parse_env_assignment("ATUM_ROLE=").unwrap(),
+            ("ATUM_ROLE".to_string(), String::new())
         );
     }
 
     #[test]
     fn parse_env_assignment_requires_key_value_separator() {
         assert_eq!(
-            super::parse_env_assignment("HERDR_ROLE").unwrap_err(),
+            super::parse_env_assignment("ATUM_ROLE").unwrap_err(),
             "env must use KEY=VALUE"
         );
     }

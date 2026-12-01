@@ -3,7 +3,7 @@ From: herdr maintainers <maintainers@herdr.dev>
 Date: Sun, 5 Jul 2026 00:00:00 +0000
 Subject: [PATCH] expose Windows raw command tails
 
-Herdr launches user-authored custom command strings through the platform shell.
+Atum launches user-authored custom command strings through the platform shell.
 On Windows, cmd.exe expects the text after /c to remain shell syntax, but
 portable-pty quotes every argv item with ArgvQuote. That escapes embedded
 quotes in the command tail and changes cmd.exe parsing.

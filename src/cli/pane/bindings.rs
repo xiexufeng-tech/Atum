@@ -22,7 +22,7 @@ pub(crate) const SPLITS: &[Choice<SplitDirection>] = &[
     Choice::new("down", SplitDirection::Down),
 ];
 const RIGHT_CLICK: &[Choice<PaneRightClickTarget>] = &[
-    Choice::new("herdr", PaneRightClickTarget::Herdr),
+    Choice::new("atum", PaneRightClickTarget::Atum),
     Choice::new("pane", PaneRightClickTarget::Pane),
 ];
 const STATES: &[Choice<PaneAgentState>] = &[
@@ -290,7 +290,7 @@ pub(crate) fn resume() -> Input<Option<Vec<String>>> {
     .value_name("RESUME_ARG")
     .configure(|arg| arg.required(false).num_args(0..).last(true))
     .help(
-        "Command that resumes this session after a Herdr restart; starts with a plain command name",
+        "Command that resumes this session after a Atum restart; starts with a plain command name",
     )
 }
 
@@ -607,7 +607,7 @@ pub(super) const LEAVES: &[Leaf] = &[
             if matches.get_flag("current") {
                 params.pane_id = crate::cli::target::caller_pane_id()
                     .map(|value| crate::cli::normalize_pane_id(&value))
-                    .ok_or_else(|| ParseError::Usage("--current requires HERDR_PANE_ID".into()))?;
+                    .ok_or_else(|| ParseError::Usage("--current requires ATUM_PANE_ID".into()))?;
             }
             Ok(Method::PaneInputSet(params))
         },

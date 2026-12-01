@@ -1,7 +1,7 @@
 //! Outer terminal window title.
 //!
-//! Herdr is a terminal emulator, so `OSC 0`/`OSC 2` written by a pane stops at
-//! Herdr and never reaches the terminal Herdr itself runs in. Without this the
+//! Atum is a terminal emulator, so `OSC 0`/`OSC 2` written by a pane stops at
+//! Atum and never reaches the terminal Atum itself runs in. Without this the
 //! host window title keeps whatever the shell or `ssh` left behind, which is
 //! what window managers show in tab and group bars.
 //!
@@ -29,8 +29,8 @@ impl App {
                 });
     }
 
-    /// Whether `ui.window_title` asks Herdr to own the outer terminal title at
-    /// all. When it does not, Herdr leaves whatever the shell or `ssh` set.
+    /// Whether `ui.window_title` asks Atum to own the outer terminal title at
+    /// all. When it does not, Atum leaves whatever the shell or `ssh` set.
     pub(crate) fn window_title_configured(&self) -> bool {
         self.window_title_template.is_some()
     }
@@ -137,7 +137,7 @@ mod tests {
             api_rx,
             event_hub,
         );
-        app.state.workspaces = vec![Workspace::test_new("herd")];
+        app.state.workspaces = vec![Workspace::test_new("demo")];
         app.state.active = Some(0);
         app.state.ensure_test_terminals();
         app
@@ -148,10 +148,10 @@ mod tests {
         let mut app = test_app();
         app.configure_window_title("{workspace}/{tab}");
 
-        assert_eq!(app.window_title().as_deref(), Some("herd/1"));
+        assert_eq!(app.window_title().as_deref(), Some("demo/1"));
 
         app.state.workspaces[0].tabs[0].custom_name = Some("build".into());
-        assert_eq!(app.window_title().as_deref(), Some("herd/build"));
+        assert_eq!(app.window_title().as_deref(), Some("demo/build"));
     }
 
     #[test]

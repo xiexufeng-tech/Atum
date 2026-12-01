@@ -65,7 +65,7 @@ case "$last" in
         script=$(cat)
         printf 'login banner\n'
         case "$script" in
-            *'uname -s'*) printf 'herdr-remote-output-ready:1\n'; uname -s; uname -m ;;
+            *'uname -s'*) printf 'atum-remote-output-ready:1\n'; uname -s; uname -m ;;
             *) PATH="$TEST_ROOT/remote bin:/usr/bin:/bin" exec /bin/sh -c "$script" ;;
         esac ;;
     *) echo "unexpected command: $last" >&2; exit 2 ;;
@@ -100,13 +100,13 @@ impl Harness {
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::write(root.join("bin/ssh"), SSH).unwrap();
         fs::set_permissions(root.join("bin/ssh"), fs::Permissions::from_mode(0o700)).unwrap();
-        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_atum"), root.join("remote herdr")).unwrap();
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_atum"), root.join("remote atum")).unwrap();
         fs::create_dir_all(root.join("remote bin")).unwrap();
-        let remote_wrapper = root.join("remote bin/herdr");
+        let remote_wrapper = root.join("remote bin/atum");
         fs::write(
             &remote_wrapper,
             r#"#!/bin/sh
-if [ "$TEST_MODE" = old ]; then printf 'herdr-api-bridge-v1\n'; exit 2; fi
+if [ "$TEST_MODE" = old ]; then printf 'atum-api-bridge-v1\n'; exit 2; fi
 case "$*" in
     *'--check')
         if IFS= read -r request; then
@@ -114,7 +114,7 @@ case "$*" in
             exit 2
         fi ;;
 esac
-exec "$TEST_REMOTE_HERDR" "$@"
+exec "$TEST_REMOTE_ATUM" "$@"
 "#,
         )
         .unwrap();
@@ -123,7 +123,7 @@ exec "$TEST_REMOTE_HERDR" "$@"
             "version": 1,
             "ssh": [{"id": PROFILE_ID, "label": "mac", "target": "fake-mac", "session": "fleet", "enabled": true}]
         })).unwrap()).unwrap();
-        let remote = UnixListener::bind(session.join("herdr.sock")).unwrap();
+        let remote = UnixListener::bind(session.join("atum.sock")).unwrap();
         remote.set_nonblocking(true).unwrap();
         let local = UnixListener::bind(root.join("local.sock")).unwrap();
         local.set_nonblocking(true).unwrap();
@@ -154,16 +154,16 @@ exec "$TEST_REMOTE_HERDR" "$@"
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_RUNTIME_DIR", &self.root)
             .env("TEST_ROOT", &self.root)
-            .env("TEST_REMOTE_HERDR", self.root.join("remote herdr"))
-            .env("HERDR_SOCKET_PATH", self.root.join("local.sock"))
+            .env("TEST_REMOTE_ATUM", self.root.join("remote atum"))
+            .env("ATUM_SOCKET_PATH", self.root.join("local.sock"))
             .env(
-                "HERDR_CLIENT_SOCKET_PATH",
+                "ATUM_CLIENT_SOCKET_PATH",
                 self.root.join("never-client.sock"),
             )
-            .env("HERDR_SESSION", "wrong-inherited-session")
-            .env("HERDR_PANE_ID", "wrong-local-pane")
-            .env_remove("HERDR_CONFIG_PATH")
-            .env_remove("HERDR_REMOTE_BINARY");
+            .env("ATUM_SESSION", "wrong-inherited-session")
+            .env("ATUM_PANE_ID", "wrong-local-pane")
+            .env_remove("ATUM_CONFIG_PATH")
+            .env_remove("ATUM_REMOTE_BINARY");
         command
     }
 
@@ -245,7 +245,7 @@ exec "$TEST_REMOTE_HERDR" "$@"
             .unwrap()
             .file_name()
             .to_string_lossy()
-            .starts_with("herdr-api-")));
+            .starts_with("atum-api-")));
     }
 }
 
@@ -341,7 +341,7 @@ fn machine_api_bootstrap_falls_back_from_an_old_path_binary() {
     fs::create_dir_all(harness.root.join(".local/bin")).unwrap();
     std::os::unix::fs::symlink(
         env!("CARGO_BIN_EXE_atum"),
-        harness.root.join(".local/bin/herdr"),
+        harness.root.join(".local/bin/atum"),
     )
     .unwrap();
     let server = harness.serve(
@@ -409,11 +409,11 @@ fn machine_api_reuses_discovery_across_commands_without_rewriting_profiles() {
 fn machine_api_recovers_a_stale_path_before_sending_a_mutation() {
     let harness = Harness::new();
     harness.warm_metadata();
-    fs::remove_file(harness.root.join("remote bin/herdr")).unwrap();
+    fs::remove_file(harness.root.join("remote bin/atum")).unwrap();
     fs::create_dir_all(harness.root.join(".local/bin")).unwrap();
     std::os::unix::fs::symlink(
         env!("CARGO_BIN_EXE_atum"),
-        harness.root.join(".local/bin/herdr"),
+        harness.root.join(".local/bin/atum"),
     )
     .unwrap();
     let before = harness.ssh_calls();
@@ -624,14 +624,14 @@ fn machine_api_remote_paths_and_wait_parameters_reach_the_server() {
                 "worktree",
                 "create",
                 "--cwd",
-                "~/Projects/herdr",
+                "~/Projects/atum",
                 "--branch",
                 "review",
                 "--path",
                 "/srv/review",
             ],
             "worktree.create",
-            json!({"cwd":"~/Projects/herdr", "branch":"review", "path":"/srv/review"}),
+            json!({"cwd":"~/Projects/atum", "branch":"review", "path":"/srv/review"}),
         ),
         (
             vec![
@@ -724,7 +724,7 @@ fn machine_api_usage_errors_do_not_connect() {
 #[test]
 fn machine_api_rejects_old_bridges_and_disconnected_machines() {
     for (mode, message) in [
-        ("old", "update Herdr"),
+        ("old", "update Atum"),
         ("offline", "test remote connection failed"),
     ] {
         let harness = Harness::new();
@@ -749,7 +749,7 @@ fn machine_api_server_stop_is_sent_only_to_the_selected_machine() {
     let server = harness.serve(json!({"result":{"type":"ok"}}), harness.protocol);
     let output = harness
         .command(&["--machine", "mac", "server", "stop"])
-        .env("HERDR_SOCKET_PATH", harness.root.join("missing-local.sock"))
+        .env("ATUM_SOCKET_PATH", harness.root.join("missing-local.sock"))
         .output()
         .unwrap();
     assert!(
@@ -779,6 +779,6 @@ fn machine_api_protocol_mismatch_never_sends_the_mutation() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("protocol_mismatch"), "{error}");
     assert!(error.contains("machine 'mac'"), "{error}");
-    assert!(!error.contains("HERDR_SOCKET_PATH="), "{error}");
+    assert!(!error.contains("ATUM_SOCKET_PATH="), "{error}");
     harness.assert_local_untouched();
 }

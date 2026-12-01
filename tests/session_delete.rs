@@ -50,9 +50,9 @@ impl SessionConfig {
         Command::new(env!("CARGO_BIN_EXE_atum"))
             .args(["session", "delete", name, "--json"])
             .env("XDG_CONFIG_HOME", &self.root)
-            .env_remove("HERDR_SESSION")
-            .env_remove("HERDR_SOCKET_PATH")
-            .env_remove("HERDR_CLIENT_SOCKET_PATH")
+            .env_remove("ATUM_SESSION")
+            .env_remove("ATUM_SOCKET_PATH")
+            .env_remove("ATUM_CLIENT_SOCKET_PATH")
             .output()
             .unwrap()
     }
@@ -150,7 +150,7 @@ fn delete_session_distinguishes_case_sensitive_siblings() {
 fn delete_session_preserves_running_session() {
     let config = SessionConfig::new();
     let dir = config.create_session("Foo");
-    let _listener = std::os::unix::net::UnixListener::bind(dir.join("herdr.sock")).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(dir.join("atum.sock")).unwrap();
 
     let output = config.delete("Foo");
 

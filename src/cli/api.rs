@@ -1,5 +1,5 @@
 // Modified for Atum command names.
-const API_SCHEMA_JSON: &str = include_str!("../../docs/next/api/herdr-api.schema.json");
+const API_SCHEMA_JSON: &str = include_str!("../../docs/next/api/atum-api.schema.json");
 
 use crate::api::schema::{EmptyParams, Method, Request};
 
@@ -90,7 +90,7 @@ fn schema_summary_text() -> std::io::Result<String> {
     schemas.sort();
 
     Ok(format!(
-        "Herdr API schema\nprotocol: {}\nschema_version: {}\nschemas: {}\n\nUse `atum api schema --json` to print the full schema.\nUse `atum api schema --output PATH` to write it to a file.\n",
+        "Atum API schema\nprotocol: {}\nschema_version: {}\nschemas: {}\n\nUse `atum api schema --json` to print the full schema.\nUse `atum api schema --output PATH` to write it to a file.\n",
         protocol,
         schema_version,
         schemas.join(", ")
@@ -112,7 +112,7 @@ mod tests {
     #[test]
     fn schema_summary_text_stays_human_sized() {
         let text = super::schema_summary_text().unwrap();
-        assert!(text.contains("Herdr API schema"));
+        assert!(text.contains("Atum API schema"));
         assert!(text.contains("Use `atum api schema --json`"));
         assert!(text.len() < 400);
     }

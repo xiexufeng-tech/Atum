@@ -7,7 +7,7 @@ pub mod support;
 mod cases;
 
 #[test]
-fn inherited_herdr_pane_and_explicit_atum_socket_select_separate_endpoints() {
+fn cli_uses_default_or_explicit_atum_socket() {
     use std::path::Path;
     use std::process::Command;
 
@@ -22,15 +22,11 @@ fn inherited_herdr_pane_and_explicit_atum_socket_select_separate_endpoints() {
         "atum"
     };
     let config_home = base.join("config");
-    let foreign_socket = base.join("herdr.sock");
     let selected_socket = base.join("chosen.sock");
     let mut cli = Command::new(env!("CARGO_BIN_EXE_atum"));
     cli.args(["workspace", "list"])
         .env("XDG_CONFIG_HOME", &config_home)
-        .env("HERDR_ENV", "1")
-        .env("HERDR_BIN_PATH", "/opt/bin/herdr")
-        .env("HERDR_SESSION", "foreign")
-        .env("HERDR_SOCKET_PATH", &foreign_socket)
+        .env_remove("ATUM_SESSION")
         .env_remove("ATUM_SOCKET_PATH")
         .env_remove("ATUM_CLIENT_SOCKET_PATH");
     let assert_selected = |cmd: &mut Command, path: &Path| {
@@ -43,19 +39,9 @@ fn inherited_herdr_pane_and_explicit_atum_socket_select_separate_endpoints() {
             .unwrap()
             .contains(&format!("at {};", path.display())));
     };
-    assert_selected(&mut cli, &config_home.join(app_dir).join("herdr.sock"));
+    assert_selected(&mut cli, &config_home.join(app_dir).join("atum.sock"));
     assert_selected(
         cli.env("ATUM_SOCKET_PATH", &selected_socket),
         &selected_socket,
-    );
-    assert_selected(
-        cli.env_remove("ATUM_SOCKET_PATH")
-            .env("HERDR_BIN_PATH", "/opt/bin/atum"),
-        &foreign_socket,
-    );
-    assert_selected(
-        cli.env("HERDR_BIN_PATH", "/opt/bin/herdr")
-            .env_remove("HERDR_ENV"),
-        &foreign_socket,
     );
 }

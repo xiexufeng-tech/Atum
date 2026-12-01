@@ -28,26 +28,26 @@ fi
 case "$*" in
     *powershell.exe*)
         if [ "$FAKE_WINDOWS_TRANSPORT_FAILURE" = yes ]; then echo 'ssh: connect to host fake-host port 22: Connection refused' >&2; exit 255; fi
-        if [ "$FAKE_WINDOWS" = yes ]; then printf '\n%s\n%s\n' 'herdr-remote-output-ready:1' 'herdr-windows:AMD64'; exit 0; fi
+        if [ "$FAKE_WINDOWS" = yes ]; then printf '\n%s\n%s\n' 'atum-remote-output-ready:1' 'atum-windows:AMD64'; exit 0; fi
         exit 1 ;;
 esac
-if [ "$last" = 'command -v herdr' ]; then
-    if [ "$FAKE_INSTALLED" != missing ]; then echo /home/remote/.local/bin/herdr; fi
+if [ "$last" = 'command -v atum' ]; then
+    if [ "$FAKE_INSTALLED" != missing ]; then echo /home/remote/.local/bin/atum; fi
     exit 0
 fi
 case "$last" in
     'tee '*) cmp - "$FAKE_ROOT/release-binary"; exit $? ;;
 esac
 case "$last" in
-    *'herdr-remote-output-ready:1'*) script=$last ;;
+    *'atum-remote-output-ready:1'*) script=$last ;;
     *) script=$(cat) ;;
 esac
-printf '\n%s\n' 'herdr-remote-output-ready:1'
+printf '\n%s\n' 'atum-remote-output-ready:1'
 case "$script" in
     *'uname -s'*) echo platform >>"$FAKE_ROOT/probes"; uname -s; uname -m ;;
     *'version='*)
         echo candidates >>"$FAKE_ROOT/probes"
-        if [ "$FAKE_INSTALLED" != missing ]; then echo /home/remote/.local/bin/herdr; fi ;;
+        if [ "$FAKE_INSTALLED" != missing ]; then echo /home/remote/.local/bin/atum; fi ;;
     *'status client --json'*)
         if [ "$FAKE_INSTALLED" = new ] || [ -f "$FAKE_ROOT/installed" ]; then
             printf '%s\n' "$FAKE_CLIENT_STATUS"
@@ -71,9 +71,9 @@ case "$script" in
     *'remote-client-bridge'*)
         printf '%s\n' "$script" >"$FAKE_ROOT/start-command"
         echo start >>"$FAKE_ROOT/actions"; echo 'test startup failure' >&2; exit 1 ;;
-    *'mkdir -p'*) printf '/fake/tmp\000/fake/herdr\000' ;;
+    *'mkdir -p'*) printf '/fake/tmp\000/fake/atum\000' ;;
     *'chmod 755'*) echo install >>"$FAKE_ROOT/actions"; touch "$FAKE_ROOT/installed" ;;
-    *'command -v herdr'*) if [ "$FAKE_INSTALLED" != missing ]; then echo /home/remote/.local/bin/herdr; fi ;;
+    *'command -v atum'*) if [ "$FAKE_INSTALLED" != missing ]; then echo /home/remote/.local/bin/atum; fi ;;
     *'test -x '*) exit 1 ;;
     *) echo "unexpected fake SSH script: $script" >&2; exit 1 ;;
 esac
@@ -126,7 +126,7 @@ fn setup_options(
     options: SetupOptions<'_>,
 ) -> SetupResult {
     let root = std::path::PathBuf::from(format!(
-        "/var/tmp/herdr-machine-setup-{}-{}-{}-{}-{}-{}",
+        "/var/tmp/atum-machine-setup-{}-{}-{}-{}-{}-{}",
         std::process::id(),
         installed,
         answer.trim().is_empty(),
@@ -147,13 +147,13 @@ fn setup_options(
     fs::write(root.join("bin/ssh"), SSH).unwrap();
     fs::set_permissions(root.join("bin/ssh"), fs::Permissions::from_mode(0o700)).unwrap();
     // The simulated SSH host has this machine's architecture. Its installer
-    // must upload the exact Herdr release bytes supplied by the manifest.
-    let release = b"Herdr release fixture";
+    // must upload the exact Atum release bytes supplied by the manifest.
+    let release = b"Atum release fixture";
     fs::write(root.join("release-binary"), release).unwrap();
     let key = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let manifest = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "assets": { &key: "https://fixture.invalid/herdr" },
+        "assets": { &key: "https://fixture.invalid/atum" },
         "sha256": { &key: format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(release)) }
     });
     fs::write(root.join("release.json"), manifest.to_string()).unwrap();
@@ -163,8 +163,8 @@ fn setup_options(
         r#"#!/bin/sh
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        https://herdr.dev/latest.json) exec cat "$FAKE_ROOT/release.json" ;;
-        -o) [ "$3" = https://fixture.invalid/herdr ] || exit 1
+        https://raw.githubusercontent.com/xiexufeng-tech/Atum/main/distribution/latest.json) exec cat "$FAKE_ROOT/release.json" ;;
+        -o) [ "$3" = https://fixture.invalid/atum ] || exit 1
             exec cp "$FAKE_ROOT/release-binary" "$2" ;;
     esac
     shift
@@ -229,12 +229,12 @@ exit 1
         String::from_utf8(status.stdout).unwrap(),
     );
     for name in [
-        "HERDR_ENV",
-        "HERDR_SESSION",
-        "HERDR_SOCKET_PATH",
-        "HERDR_CLIENT_SOCKET_PATH",
-        "HERDR_REMOTE_BINARY",
-        "HERDR_CONFIG_PATH",
+        "ATUM_ENV",
+        "ATUM_SESSION",
+        "ATUM_SOCKET_PATH",
+        "ATUM_CLIENT_SOCKET_PATH",
+        "ATUM_REMOTE_BINARY",
+        "ATUM_CONFIG_PATH",
     ] {
         command.env_remove(name);
     }
@@ -335,7 +335,7 @@ fn machine_add_accepts_help_argument_order() {
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "herdr-machine-add-order-{}-{nonce}",
+        "atum-machine-add-order-{}-{nonce}",
         std::process::id()
     ));
     fs::create_dir(&root).unwrap();
@@ -359,12 +359,12 @@ fn machine_add_accepts_help_argument_order() {
     command.env("XDG_STATE_HOME", root.join("state"));
     command.env("XDG_RUNTIME_DIR", &root);
     for name in [
-        "HERDR_ENV",
-        "HERDR_SESSION",
-        "HERDR_SOCKET_PATH",
-        "HERDR_CLIENT_SOCKET_PATH",
-        "HERDR_REMOTE_BINARY",
-        "HERDR_CONFIG_PATH",
+        "ATUM_ENV",
+        "ATUM_SESSION",
+        "ATUM_SOCKET_PATH",
+        "ATUM_CLIENT_SOCKET_PATH",
+        "ATUM_REMOTE_BINARY",
+        "ATUM_CONFIG_PATH",
     ] {
         command.env_remove(name);
     }

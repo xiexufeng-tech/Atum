@@ -172,7 +172,7 @@ pub(super) fn remote_error(error: io::Error) -> io::Error {
 
 pub(super) fn restart_guidance() -> String {
     TARGET.with(|target| match target.borrow().as_ref() {
-        Some(target) => format!("Update Herdr and restart the server on machine '{}' (session {}). Stopping the server exits its pane processes.", target.profile.label, target.profile.session),
+        Some(target) => format!("Update Atum and restart the server on machine '{}' (session {}). Stopping the server exits its pane processes.", target.profile.label, target.profile.session),
         None => crate::session::active_restart_after_update_guidance(),
     })
 }
@@ -209,7 +209,7 @@ pub(super) fn caller_pane_id() -> Option<String> {
     if is_remote() {
         return None;
     }
-    std::env::var("HERDR_PANE_ID")
+    std::env::var("ATUM_PANE_ID")
         .ok()
         .filter(|value| !value.trim().is_empty())
 }
@@ -346,20 +346,20 @@ mod tests {
     #[test]
     fn machine_prefix_routes_without_consuming_command_payload() {
         for prefix in [args(&["--machine", "mac"]), args(&["--machine=mac"])] {
-            let mut input = args(&["herdr"]);
+            let mut input = args(&["atum"]);
             input.extend(prefix);
             input.extend(args(&["agent", "prompt", "w4:p1", "--machine"]));
             assert_eq!(
                 parse_machine_prefix(&input).unwrap(),
                 Some((
                     "mac".into(),
-                    args(&["herdr", "agent", "prompt", "w4:p1", "--machine"])
+                    args(&["atum", "agent", "prompt", "w4:p1", "--machine"])
                 ))
             );
         }
         assert_eq!(
             parse_machine_prefix(&args(&[
-                "herdr",
+                "atum",
                 "agent",
                 "prompt",
                 "w4:p1",
@@ -373,12 +373,12 @@ mod tests {
     #[test]
     fn machine_prefix_rejects_missing_target_and_conflicting_global_options() {
         for input in [
-            args(&["herdr", "--machine"]),
-            args(&["herdr", "--machine="]),
-            args(&["herdr", "--machine", "--help"]),
-            args(&["herdr", "--machine", "mac"]),
+            args(&["atum", "--machine"]),
+            args(&["atum", "--machine="]),
+            args(&["atum", "--machine", "--help"]),
+            args(&["atum", "--machine", "mac"]),
             args(&[
-                "herdr",
+                "atum",
                 "--machine",
                 "mac",
                 "--machine",
@@ -387,7 +387,7 @@ mod tests {
                 "list",
             ]),
             args(&[
-                "herdr",
+                "atum",
                 "--machine",
                 "mac",
                 "--session",
@@ -396,7 +396,7 @@ mod tests {
                 "list",
             ]),
             args(&[
-                "herdr",
+                "atum",
                 "--session",
                 "other",
                 "--machine",
@@ -405,7 +405,7 @@ mod tests {
                 "list",
             ]),
             args(&[
-                "herdr",
+                "atum",
                 "--remote",
                 "other",
                 "--machine",
@@ -455,7 +455,7 @@ mod tests {
             &["api", "schema", "--output", "schema.json"],
             &["status", "client"],
         ] {
-            let mut input = args(&["herdr"]);
+            let mut input = args(&["atum"]);
             input.extend(args(command));
             assert!(validate_machine_command(&input).is_err(), "{input:?}");
         }
@@ -469,7 +469,7 @@ mod tests {
             &["api", "snapshot"],
             &["server", "stop"],
         ] {
-            let mut input = args(&["herdr"]);
+            let mut input = args(&["atum"]);
             input.extend(args(command));
             assert!(validate_machine_command(&input).is_ok(), "{input:?}");
         }

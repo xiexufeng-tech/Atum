@@ -12,6 +12,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def app_icon(resources, temporary):
+    iconset = Path(temporary) / "Atum.iconset"
+    iconset.mkdir()
+    for size in (16, 32, 128, 256, 512):
+        for scale, suffix in ((1, ""), (2, "@2x")):
+            pixels = str(size * scale)
+            output = iconset / f"icon_{size}x{size}{suffix}.png"
+            subprocess.run([
+                "sips", "-z", pixels, pixels, ROOT / "assets/logo.png", "--out", output,
+            ], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["iconutil", "-c", "icns", iconset, "-o", resources / "Atum.icns"], check=True)
+
+
 def cargo_notices(packages, destination):
     entries = []
     texts = {}
@@ -86,11 +99,13 @@ def main(artifacts):
         resources = contents / "Resources"
         executable_dir.mkdir(parents=True)
         resources.mkdir()
+        app_icon(resources, temporary)
         shutil.copy2(binary, executable_dir / "atum")
         info = {
             "CFBundleExecutable": "atum",
             "CFBundleIdentifier": "dev.atum.desktop",
             "CFBundleName": "Atum",
+            "CFBundleIconFile": "Atum.icns",
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": version,
             "CFBundleVersion": version,

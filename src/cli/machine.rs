@@ -18,11 +18,11 @@ const HELP: &str = "Usage:
   atum machine enable <profile-id>
   atum machine disable <profile-id>
 
-Add prepares the remote Herdr installation and starts its server before saving.
+Add prepares the remote Atum installation and starts its server before saving.
 Missing or incompatible installations require approval in an interactive terminal.
 Changes apply automatically to open local Atum clients.
 Removing or disabling a machine leaves its remote sessions running.
-Saved machines contain only a label, SSH target, explicit Herdr session, and enabled state.
+Saved machines contain only a label, SSH target, explicit Atum session, and enabled state.
 SSH credentials and key material remain owned by OpenSSH.";
 
 #[derive(Serialize)]
