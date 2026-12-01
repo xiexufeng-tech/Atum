@@ -3,6 +3,42 @@ use ratatui::layout::Rect;
 use crate::app;
 use crate::protocol::{self, FrameData};
 
+// Bound the combined history before JSON escaping, leaving room for the rest of an
+// endpoint snapshot. Keep the newest text even if a single reply exceeds its share.
+fn fit_chat_history(panes: &mut [protocol::ClientShellPane]) {
+    const TEXT_BUDGET: usize = 96 * 1024;
+    let count = panes
+        .iter()
+        .filter(|pane| {
+            pane.codex_chat
+                .as_ref()
+                .is_some_and(|chat| !chat.messages.is_empty())
+        })
+        .count();
+    if count == 0 {
+        return;
+    }
+    for chat in panes.iter_mut().filter_map(|pane| pane.codex_chat.as_mut()) {
+        let mut remaining = TEXT_BUDGET / count;
+        let mut keep = 0;
+        for message in chat.messages.iter_mut().rev() {
+            remaining = remaining.saturating_sub(64); // role, quotes and delimiters
+            if remaining < "…".len() {
+                break;
+            }
+            if message.text.len() > remaining {
+                let start = message
+                    .text
+                    .ceil_char_boundary(message.text.len() - (remaining - "…".len()));
+                message.text.replace_range(..start, "…");
+            }
+            keep += 1;
+            remaining -= message.text.len();
+        }
+        chat.messages.drain(..chat.messages.len() - keep);
+    }
+}
+
 #[cfg(test)]
 pub(super) fn snapshot(
     app: &app::App,
@@ -121,22 +157,47 @@ pub(super) fn snapshot_with_completions(
             }
         })
         .collect();
-    let panes = snapshot
+    let mut panes: Vec<_> = snapshot
         .panes
         .into_iter()
         .map(|pane| {
             let pane_id = pane.pane_id;
             let focused = focused_pane_id.as_deref() == Some(pane_id.as_str());
-            let right_click_passthrough = app
-                .parse_pane_id(&pane_id)
-                .and_then(|(workspace_index, pane_id)| {
-                    app.state
-                        .workspaces
-                        .get(workspace_index)?
-                        .pane_state(pane_id)
-                })
+            let target = app.parse_pane_id(&pane_id);
+            let right_click_passthrough = target
+                .and_then(|(ws, id)| app.state.workspaces.get(ws)?.pane_state(id))
                 .is_some_and(|pane| pane.right_click_passthrough);
+            let codex_chat =
+                target
+                    .filter(|_| focused_tab_id.as_deref() == Some(&pane.tab_id))
+                    .and_then(|(ws, id)| {
+                        app.state
+                            .runtime_for_pane_in_workspace(&app.terminal_runtimes, ws, id)
+                    })
+                    .and_then(|runtime| {
+                        use crate::codex_transcript::{ChatMessage, ChatRole, TurnPreview};
+                        let (mut chat, preview) = runtime.codex_chat()?;
+                        if let Some(last) = chat.messages.last().filter(|m| {
+                            preview != TurnPreview::Inactive && m.role == ChatRole::User
+                        }) {
+                            let text =
+                                if pane.agent_status == crate::api::schema::AgentStatus::Blocked {
+                                    "等待终端确认…".to_owned()
+                                } else {
+                                    (preview == TurnPreview::PlainReply)
+                                        .then(|| runtime.codex_live_reply(&last.text))
+                                        .flatten()
+                                        .unwrap_or_else(|| "Codex 正在处理…".into())
+                                };
+                            chat.messages.push(ChatMessage {
+                                role: ChatRole::Activity,
+                                text,
+                            });
+                        }
+                        Some(chat)
+                    });
             protocol::ClientShellPane {
+                codex_chat,
                 pane_id,
                 workspace_id: pane.workspace_id,
                 tab_id: pane.tab_id,
@@ -148,6 +209,7 @@ pub(super) fn snapshot_with_completions(
             }
         })
         .collect();
+    fit_chat_history(&mut panes);
     let agents = snapshot
         .agents
         .into_iter()
@@ -628,6 +690,45 @@ fn split_hit_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn several_long_codex_replies_keep_the_latest_utf8_text_in_every_visible_chat() {
+        use crate::codex_transcript::{ChatMessage, ChatRole, CodexChat};
+        let reply = format!("{}末尾", "内容".repeat(18000));
+        let mut panes: Vec<_> = (0..4)
+            .map(|n| protocol::ClientShellPane {
+                pane_id: format!("w1:p{n}"),
+                workspace_id: "w1".into(),
+                tab_id: "w1:t1".into(),
+                label: None,
+                cwd: None,
+                foreground_cwd: None,
+                focused: false,
+                right_click_passthrough: false,
+                codex_chat: Some(CodexChat {
+                    binding: n.to_string(),
+                    messages: vec![
+                        ChatMessage {
+                            role: ChatRole::User,
+                            text: "earlier turn".into(),
+                        },
+                        ChatMessage {
+                            role: ChatRole::Assistant,
+                            text: reply.clone(),
+                        },
+                    ],
+                }),
+            })
+            .collect();
+        fit_chat_history(&mut panes);
+        for pane in panes {
+            let chat = pane.codex_chat.unwrap();
+            assert_eq!(chat.messages.len(), 1);
+            assert!(chat.messages[0].text.starts_with('…'));
+            assert!(chat.messages[0].text.ends_with("末尾"));
+            assert!(chat.messages[0].text.len() < 24 * 1024);
+        }
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn snapshot_metadata_skips_scroll_reads_and_preserves_public_session_data() {

@@ -1,0 +1,661 @@
+mod draft;
+
+use super::{ClientLoopEvent, CELL_HEIGHT, CELL_WIDTH};
+use crate::client::endpoint::ClientEndpointId;
+use crate::codex_transcript::{ChatMessage, ChatRole};
+use draft::Draft;
+use gpui::{
+    canvas, div, fill, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, HighlightStyle, KeyDownEvent,
+    MouseButton, Pixels, Point, Render, ScrollHandle, StyledText, TextLayout, UTF16Selection,
+    UnderlineStyle, Window,
+};
+use ratatui::layout::Rect;
+use std::collections::HashMap;
+use std::ops::Range;
+use tokio::sync::mpsc;
+
+#[derive(Debug)]
+pub(crate) struct DesktopChatPanel {
+    pub(crate) pane_id: String,
+    pub(crate) binding: String,
+    pub(crate) endpoint_id: ClientEndpointId,
+    pub(crate) rect: Rect,
+    pub(crate) focused: bool,
+    pub(crate) messages: Vec<ChatMessage>,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct Target {
+    endpoint_id: ClientEndpointId,
+    pane_id: String,
+    binding: String,
+}
+
+#[derive(Default)]
+pub(super) struct Panels {
+    visible: Vec<(Target, Rect)>,
+    focused_pane: Option<Target>,
+    editors: HashMap<Target, Entity<Chat>>,
+}
+
+impl Panels {
+    pub(super) fn present(
+        &mut self,
+        panels: Vec<DesktopChatPanel>,
+        input: &mpsc::UnboundedSender<ClientLoopEvent>,
+        terminal: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut visible = Vec::with_capacity(panels.len());
+        let previous_focus = self.focused_pane.take();
+        for p in panels {
+            let key = Target {
+                endpoint_id: p.endpoint_id,
+                pane_id: p.pane_id,
+                binding: p.binding,
+            };
+            if p.focused {
+                self.focused_pane = Some(key.clone());
+            }
+            let view = self.editors.entry(key.clone()).or_insert_with(|| {
+                cx.new(|cx| Chat::new(key.clone(), input.clone(), terminal.clone(), window, cx))
+            });
+            view.update(cx, |chat, cx| {
+                if chat.messages != p.messages {
+                    let at_bottom =
+                        chat.history.max_offset().height + chat.history.offset().y <= px(2.);
+                    chat.messages = p.messages;
+                    if at_bottom {
+                        chat.history.scroll_to_bottom();
+                    }
+                    cx.notify();
+                }
+            });
+            visible.push((key, p.rect));
+        }
+        if previous_focus != self.focused_pane {
+            if let Some(editor) = previous_focus
+                .as_ref()
+                .and_then(|key| self.editors.get(key))
+            {
+                if editor.read(cx).focus.is_focused(window) {
+                    terminal.focus(window);
+                }
+            }
+        }
+        // A menu, tab switch or disconnect may remove a focused editor.
+        for (key, _) in &self.visible {
+            if !visible.iter().any(|(other, _)| key == other) {
+                let view = &self.editors[key];
+                if view.read(cx).focus.is_focused(window) {
+                    terminal.focus(window);
+                }
+                view.update(cx, |chat, _| {
+                    chat.draft.marked = None;
+                    chat.layout = None;
+                    chat.messages.clear();
+                });
+            }
+        }
+        self.editors.retain(|key, view| {
+            visible.iter().any(|(other, _)| key == other)
+                || !view.read(cx).draft.text.is_empty()
+                || view.read(cx).pending.is_some()
+        });
+        self.visible = visible;
+    }
+
+    pub(super) fn focus_chat(&self, window: &mut Window, cx: &App) -> bool {
+        if let Some(view) = self
+            .focused_pane
+            .as_ref()
+            .and_then(|key| self.editors.get(key))
+        {
+            view.read(cx).focus.focus(window);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn submit_result(
+        &self,
+        endpoint_id: ClientEndpointId,
+        pane_id: String,
+        binding: String,
+        text: String,
+        error: Option<String>,
+        cx: &mut App,
+    ) {
+        let key = Target {
+            endpoint_id,
+            pane_id,
+            binding,
+        };
+        if let Some(view) = self.editors.get(&key) {
+            view.update(cx, |chat, cx| {
+                if chat
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(pending, _)| *pending == text)
+                {
+                    chat.pending = None;
+                    if error.is_none() && chat.draft.text == text && chat.draft.marked.is_none() {
+                        chat.draft = Draft::default();
+                        chat.history.scroll_to_bottom();
+                    }
+                    chat.error = error;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub(super) fn elements(&self) -> impl Iterator<Item = gpui::Div> + '_ {
+        self.visible.iter().map(|(key, rect)| {
+            div()
+                .absolute()
+                .left(px(f32::from(rect.x) * CELL_WIDTH))
+                .top(px(f32::from(rect.y) * CELL_HEIGHT))
+                .w(px(f32::from(rect.width) * CELL_WIDTH))
+                .h(px(f32::from(rect.height) * CELL_HEIGHT))
+                .overflow_hidden()
+                .occlude()
+                .child(self.editors[key].clone())
+        })
+    }
+}
+
+struct Chat {
+    target: Target,
+    focus: FocusHandle,
+    terminal: FocusHandle,
+    input: mpsc::UnboundedSender<ClientLoopEvent>,
+    messages: Vec<ChatMessage>,
+    history: ScrollHandle,
+    composer: ScrollHandle,
+    draft: Draft,
+    layout: Option<TextLayout>,
+    dragging: bool,
+    follow_caret: bool,
+    pending: Option<(String, gpui::Task<()>)>,
+    error: Option<String>,
+}
+
+impl Chat {
+    fn new(
+        target: Target,
+        input: mpsc::UnboundedSender<ClientLoopEvent>,
+        terminal: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        cx.on_focus(&focus, window, |chat, _, cx| {
+            let _ = chat.input.send(ClientLoopEvent::DesktopChatFocus {
+                endpoint_id: chat.target.endpoint_id.clone(),
+                pane_id: chat.target.pane_id.clone(),
+                binding: chat.target.binding.clone(),
+            });
+            cx.notify();
+        })
+        .detach();
+        cx.on_blur(&focus, window, |chat, _, cx| {
+            chat.draft.marked = None;
+            chat.dragging = false;
+            cx.notify();
+        })
+        .detach();
+        Self {
+            target,
+            focus,
+            terminal,
+            input,
+            messages: Vec::new(),
+            history: ScrollHandle::new(),
+            composer: ScrollHandle::new(),
+            draft: Draft::default(),
+            layout: None,
+            dragging: false,
+            follow_caret: false,
+            pending: None,
+            error: None,
+        }
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some()
+            || self.target.binding.is_empty()
+            || self.draft.marked.is_some()
+            || self.draft.text.trim().is_empty()
+        {
+            return;
+        }
+        if self
+            .input
+            .send(ClientLoopEvent::DesktopChatSend {
+                endpoint_id: self.target.endpoint_id.clone(),
+                pane_id: self.target.pane_id.clone(),
+                binding: self.target.binding.clone(),
+                text: self.draft.text.clone(),
+            })
+            .is_ok()
+        {
+            self.error = None;
+            let timeout = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(12));
+            let task = cx.spawn(async move |chat, cx| {
+                timeout.await;
+                let _ = chat.update(cx, |chat, cx| {
+                    chat.pending = None;
+                    chat.error = Some("未收到发送确认。请检查终端后再试。".into());
+                    cx.notify();
+                });
+            });
+            self.pending = Some((self.draft.text.clone(), task));
+        } else {
+            self.error = Some("会话连接已断开。".into());
+        }
+        cx.notify();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if key.modifiers.platform && key.key == "w" {
+            window.remove_window();
+            return;
+        }
+        if self.draft.marked.is_some() {
+            return;
+        }
+        let shortcut = key.modifiers.platform || key.modifiers.control;
+        let shift = key.modifiers.shift;
+        match key.key.as_str() {
+            "v" if shortcut => {
+                if let Some(s) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.draft.replace(None, &s);
+                }
+            }
+            "a" if shortcut => {
+                self.draft.anchor = 0;
+                self.draft.cursor = self.draft.text.len();
+            }
+            "c" | "x" if shortcut => {
+                let r = self.draft.selection();
+                if !r.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.draft.text[r].to_owned()));
+                    if key.key == "x" {
+                        self.draft.replace(None, "");
+                    }
+                }
+            }
+            "left" | "right" => self.draft.move_horizontal(key.key == "right", shift),
+            "up" | "down" => {
+                if let Some(layout) = &self.layout {
+                    if let Some(p) = layout.position_for_index(self.draft.cursor) {
+                        let dy = if key.key == "down" { 1.5 } else { -0.5 };
+                        let index = self.index_at(p + point(px(0.), layout.line_height() * dy));
+                        self.draft.move_to(index, shift);
+                    }
+                }
+            }
+            "home" => self.draft.move_to(0, shift),
+            "end" => self.draft.move_to(self.draft.text.len(), shift),
+            "backspace" | "delete" => {
+                if self.draft.selection().is_empty() {
+                    self.draft.move_horizontal(key.key == "delete", true);
+                }
+                self.draft.replace(None, "");
+            }
+            "enter" if shift => {
+                self.draft.replace(None, "\n");
+            }
+            "enter" => {
+                if !event.is_held {
+                    self.submit(cx);
+                }
+            }
+            "escape" | "f6" => {
+                if !event.is_held {
+                    self.terminal.focus(window);
+                }
+            }
+            _ => return,
+        }
+        self.follow_caret = true;
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn index_at(&self, p: Point<Pixels>) -> usize {
+        self.layout.as_ref().map_or(self.draft.cursor, |layout| {
+            layout
+                .index_for_position(p)
+                .unwrap_or_else(|i| i)
+                .min(self.draft.text.len())
+        })
+    }
+
+    fn editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty = self.draft.text.is_empty();
+        let display = if empty {
+            "输入消息…".to_string()
+        } else {
+            format!("{}\u{200b}", self.draft.text)
+        };
+        let selection = self.draft.selection();
+        let highlight = if let Some(r) = &self.draft.marked {
+            Some((
+                r.clone(),
+                HighlightStyle {
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ))
+        } else if !selection.is_empty() {
+            Some((
+                selection.clone(),
+                HighlightStyle {
+                    background_color: Some(rgb(0x535353).into()),
+                    ..Default::default()
+                },
+            ))
+        } else {
+            None
+        };
+        let text = StyledText::new(display).with_highlights(highlight);
+        let layout = text.layout().clone();
+        self.layout = Some(layout.clone());
+        let entity = cx.entity();
+        let focus = self.focus.clone();
+        let cursor = self.draft.cursor;
+        let focused = focus.is_focused(window);
+        let composer = self.composer.clone();
+        let follow_caret = std::mem::take(&mut self.follow_caret);
+        let overlay = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                if focused {
+                    if let Some(p) = layout.position_for_index(cursor) {
+                        let height = layout.line_height();
+                        if selection.is_empty() {
+                            window.paint_quad(fill(
+                                Bounds::new(p, size(px(1.), height)),
+                                rgb(0xf0f0f0),
+                            ));
+                        }
+                        if follow_caret {
+                            let viewport = composer.bounds();
+                            let delta = if p.y < viewport.top() {
+                                viewport.top() - p.y
+                            } else if p.y + height > viewport.bottom() {
+                                viewport.bottom() - p.y - height
+                            } else {
+                                px(0.)
+                            };
+                            if delta != px(0.) {
+                                let offset = composer.offset();
+                                composer.set_offset(point(
+                                    offset.x,
+                                    (offset.y + delta).clamp(-composer.max_offset().height, px(0.)),
+                                ));
+                                window.on_next_frame(move |_, cx| cx.notify(entity.entity_id()));
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        div()
+            .id("composer")
+            .flex_1()
+            .min_w_0()
+            .max_h(px(82.))
+            .overflow_y_scroll()
+            .track_scroll(&self.composer)
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|chat, event: &gpui::MouseDownEvent, _, cx| {
+                    let index = chat.index_at(event.position);
+                    chat.draft.move_to(index, event.modifiers.shift);
+                    chat.dragging = true;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|chat, event: &gpui::MouseMoveEvent, _, cx| {
+                if chat.dragging && event.pressed_button == Some(MouseButton::Left) {
+                    let index = chat.index_at(event.position);
+                    chat.draft.move_to(index, true);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|chat, _, _, _| chat.dragging = false),
+            )
+            .child(
+                div()
+                    .relative()
+                    .min_h(px(21.))
+                    .line_height(px(21.))
+                    .text_size(px(14.))
+                    .text_color(rgb(if empty { 0x929292 } else { 0xf0f0f0 }))
+                    .child(text)
+                    .child(overlay),
+            )
+    }
+}
+
+impl Render for Chat {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut history = div()
+            .id("history")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.history)
+            .px(px(12.))
+            .py(px(4.));
+        if self.messages.is_empty() {
+            history = history.child(div().text_size(px(12.)).text_color(rgb(0x999999)).child(
+                if self.target.binding.is_empty() {
+                    "正在连接 Codex 会话…"
+                } else {
+                    "暂无消息"
+                },
+            ));
+        }
+        for message in &self.messages {
+            let label = match message.role {
+                ChatRole::User => "你",
+                ChatRole::Assistant => "Codex",
+                ChatRole::Activity => "终端实况",
+            };
+            history = history.child(
+                div()
+                    .py(px(8.))
+                    .child(
+                        div()
+                            .mb(px(3.))
+                            .text_size(px(11.))
+                            .text_color(rgb(0xa8a8a8))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(21.))
+                            .child(message.text.clone()),
+                    ),
+            );
+        }
+        let enabled = self.pending.is_none()
+            && !self.target.binding.is_empty()
+            && !self.draft.text.trim().is_empty()
+            && self.draft.marked.is_none();
+        let send = div()
+            .id("send")
+            .flex_none()
+            .px(px(7.))
+            .py(px(2.))
+            .rounded_sm()
+            .text_size(px(12.))
+            .bg(rgb(if enabled { 0xdddddd } else { 0x333333 }))
+            .text_color(rgb(if enabled { 0x151515 } else { 0x999999 }))
+            .child(if self.pending.is_some() {
+                "发送中"
+            } else {
+                "发送"
+            })
+            .when(enabled, |button| {
+                button
+                    .cursor_pointer()
+                    .on_click(cx.listener(|chat, _, _, cx| chat.submit(cx)))
+            });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgb(0x202020))
+            .border_l_1()
+            .border_color(rgb(0x505050))
+            .text_color(rgb(0xeaeaea))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(12.))
+                    .py(px(5.))
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .border_b_1()
+                    .border_color(rgb(0x383838))
+                    .child("Chat"),
+            )
+            .child(history)
+            .when_some(self.error.clone(), |panel, error| {
+                panel.child(
+                    div()
+                        .px(px(9.))
+                        .py(px(4.))
+                        .text_size(px(12.))
+                        .text_color(rgb(0xcfcfcf))
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_end()
+                    .gap(px(6.))
+                    .px(px(9.))
+                    .py(px(7.))
+                    .border_t_1()
+                    .border_color(rgb(0x444444))
+                    .bg(rgb(0x282828))
+                    .child(self.editor(window, cx))
+                    .child(send),
+            )
+    }
+}
+
+impl EntityInputHandler for Chat {
+    fn text_for_range(
+        &mut self,
+        r: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let r = self.draft.from_utf16(r);
+        *actual = Some(self.draft.to_utf16(r.clone()));
+        Some(self.draft.text[r].to_owned())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.draft.to_utf16(self.draft.selection()),
+            reversed: self.draft.anchor > self.draft.cursor,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.draft.marked.clone().map(|r| self.draft.to_utf16(r))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.draft.marked = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft.replace(range, text);
+        self.follow_caret = true;
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft.compose(range, text, selected);
+        self.follow_caret = true;
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        r: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let layout = self.layout.as_ref()?;
+        let index = self.draft.from_utf16(r).start;
+        Some(Bounds::new(
+            layout.position_for_index(index).unwrap_or(bounds.origin),
+            size(px(1.), layout.line_height()),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        p: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        let i = self.index_at(p);
+        Some(self.draft.to_utf16(i..i).start)
+    }
+}

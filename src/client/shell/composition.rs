@@ -344,6 +344,25 @@ impl ClientShellState {
             frame.cells[start..start + usize::from(bar.width)].to_vec()
         });
         blit_pane_surface(&mut frame, &surface.frame, layout.pane_surface);
+        self.hits.chats = codex_chat::render(
+            &mut self.chat,
+            surface,
+            snapshot,
+            &mut frame,
+            layout.pane_surface,
+            &self.config.palette,
+            self.mode == ClientShellMode::Terminal
+                && self.overlay.is_none()
+                && surface.popup.is_none(),
+        );
+        if self
+            .chat
+            .focused
+            .as_ref()
+            .is_some_and(|target| !self.hits.chats.iter().any(|hit| &hit.target == target))
+        {
+            self.chat.focused = None;
+        }
         restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
         let mut occlusion = crate::kitty_graphics::surface::Occlusion::default();
         let has_selection = self
@@ -635,6 +654,7 @@ impl ClientShellState {
             }
             frame.replace_from_ratatui_buffer_preserving_effects(&composed, None);
             self.hits.panes.clear();
+            self.hits.chats.clear();
             self.hits.pane_splits.clear();
             self.hits.popup = None;
         }
@@ -717,11 +737,16 @@ impl ClientShellState {
         if self.endpoint_status(&self.active_endpoint_id) != Some(ClientEndpointStatus::Online) {
             frame.cursor = None;
             self.hits.panes.clear();
+            self.hits.chats.clear();
             self.hits.pane_splits.clear();
             self.hits.popup = None;
         }
         let graphics = self.compose_graphics(layout, &occlusion);
-        Some(crate::client::frame_output::ComposedFrame { frame, graphics })
+        Some(crate::client::frame_output::ComposedFrame {
+            frame,
+            graphics,
+            chat_panels: Vec::new(),
+        })
     }
 }
 

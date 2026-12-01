@@ -20,6 +20,7 @@ mod build_info;
 mod checksum;
 mod cli;
 mod client;
+mod codex_transcript;
 mod config;
 mod copy_mode;
 mod detect;

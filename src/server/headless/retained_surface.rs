@@ -194,6 +194,7 @@ struct CollectedPanePatch {
     mouse_reporting: bool,
     sgr_pixel_mouse: bool,
     alternate_screen_active: bool,
+    codex_chat_active: bool,
     graphics_may_have_placements: bool,
 }
 
@@ -359,6 +360,7 @@ impl HeadlessServer {
                 mouse_reporting: snapshot.mouse_reporting,
                 sgr_pixel_mouse: snapshot.sgr_pixel_mouse,
                 alternate_screen_active: snapshot.alternate_screen_active,
+                codex_chat_active: runtime.codex_chat_active(),
                 graphics_may_have_placements: snapshot.graphics_may_have_placements,
             });
         }
@@ -385,6 +387,9 @@ impl HeadlessServer {
                 // Alternate-screen transitions change whether the pane reserves
                 // a scrollbar gutter. Recompute layout and resize the runtime
                 // through the complete renderer before retaining further rows.
+                if crate::ui::codex_chat_geometry_changed(pane, collected_pane.codex_chat_active) {
+                    fallback!("codex_chat_geometry");
+                }
                 if pane.alternate_screen_active != collected_pane.alternate_screen_active {
                     fallback!("alternate_screen_geometry");
                 }

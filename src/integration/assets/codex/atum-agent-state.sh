@@ -3,7 +3,7 @@
 # managed by atum; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # ATUM_INTEGRATION_ID=codex
-# ATUM_INTEGRATION_VERSION=10
+# ATUM_INTEGRATION_VERSION=11
 
 set -eu
 
@@ -72,6 +72,7 @@ if agent_session_id:
         "agent": "codex",
         "seq": report_seq,
         "agent_session_id": agent_session_id,
+        "agent_session_path": transcript_path,
     }
     if session_start_source:
         params["session_start_source"] = session_start_source

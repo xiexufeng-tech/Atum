@@ -2,7 +2,7 @@
 # managed by atum; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # ATUM_INTEGRATION_ID=codex
-# ATUM_INTEGRATION_VERSION=10
+# ATUM_INTEGRATION_VERSION=11
 
 param([string]$Action = "")
 
@@ -27,6 +27,26 @@ if ([string]::IsNullOrWhiteSpace($sessionId)) { exit 0 }
 if ([string]::IsNullOrWhiteSpace($payload.transcript_path)) { exit 0 }
 if (-not [string]::IsNullOrWhiteSpace($env:CODEX_THREAD_ID) -and $env:CODEX_THREAD_ID -ne $sessionId) { exit 0 }
 
+# A shared app-server can retain the pane environment of its first client.
+# Only a hook running beneath this pane's foreground TUI can vouch for a file.
+function Test-PaneCodexAncestor([string]$AtumBin) {
+    try {
+        $reply = & $AtumBin pane process-info --pane $env:ATUM_PANE_ID 2>$null | ConvertFrom-Json
+        $foreground = @($reply.result.process_info.foreground_processes | ForEach-Object { $_.pid })
+        $parent = $PID
+        for ($depth = 0; $parent -gt 0 -and $depth -lt 16; $depth++) {
+            $entry = Get-CimInstance Win32_Process -Filter "ProcessId=$parent" -Property ProcessId,ParentProcessId,Name,CommandLine -ErrorAction Stop
+            if ($null -eq $entry) { return $false }
+            if ($entry.Name -match '^codex(?:\.exe)?$') {
+                if ($entry.CommandLine -match '(?:^|\s)app-server(?:\s|$)') { return $false }
+                if ($foreground -contains $entry.ProcessId) { return $true }
+            }
+            $parent = $entry.ParentProcessId
+        }
+    } catch {}
+    return $false
+}
+
 $seq = [DateTimeOffset]::UtcNow.Ticks
 $atum = if ([string]::IsNullOrWhiteSpace($env:ATUM_BIN_PATH)) { "atum" } else { $env:ATUM_BIN_PATH }
 try {
@@ -43,6 +63,9 @@ try {
         "--agent-session-id",
         "$sessionId"
     )
+    if (Test-PaneCodexAncestor $atum) {
+        $args += @("--agent-session-path", "$($payload.transcript_path)")
+    }
     if ($payload.hook_event_name -eq "SessionStart" -and $payload.source -is [string] -and -not [string]::IsNullOrWhiteSpace($payload.source)) {
         $args += @("--session-start-source", "$($payload.source)")
     }

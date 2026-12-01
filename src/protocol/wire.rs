@@ -1056,6 +1056,8 @@ pub struct ClientShellTab {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientShellPane {
+    #[serde(default)]
+    pub codex_chat: Option<crate::codex_transcript::CodexChat>,
     pub pane_id: String,
     pub workspace_id: String,
     pub tab_id: String,
@@ -1132,6 +1134,12 @@ pub struct SurfaceRect {
     pub y: u16,
     pub width: u16,
     pub height: u16,
+}
+
+impl From<SurfaceRect> for ratatui::layout::Rect {
+    fn from(rect: SurfaceRect) -> Self {
+        Self::new(rect.x, rect.y, rect.width, rect.height)
+    }
 }
 
 impl From<ratatui::layout::Rect> for SurfaceRect {
@@ -2841,6 +2849,7 @@ mod tests {
                 agent_status: crate::api::schema::AgentStatus::Idle,
             }],
             panes: vec![ClientShellPane {
+                codex_chat: None,
                 pane_id: "w1:p1".into(),
                 workspace_id: "w1".into(),
                 tab_id: "w1:t1".into(),

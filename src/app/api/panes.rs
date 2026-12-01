@@ -1613,6 +1613,10 @@ impl App {
         let report_is_newer = self
             .pane_terminal(ws_idx, pane_id)
             .is_some_and(|terminal| terminal.hook_report_is_newer(&params.source, params.seq));
+        let rollout_path = params
+            .agent_session_path
+            .as_ref()
+            .map(std::path::PathBuf::from);
         let session_ref = crate::agent_resume::session_ref_from_report(
             &params.source,
             &agent_label,
@@ -1631,6 +1635,13 @@ impl App {
         });
         let applied =
             report_is_newer && self.session_report_applied(ws_idx, pane_id, session_ref.as_ref());
+        if applied && params.source == "atum:codex" && agent_label == "codex" {
+            if let (Some(session), Some((runtime, _))) =
+                (session_ref.as_ref(), self.lookup_runtime(ws_idx, pane_id))
+            {
+                runtime.report_codex_rollout(session.value.clone(), rollout_path);
+            }
+        }
         self.report_agent_resume(
             id,
             ws_idx,

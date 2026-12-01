@@ -1154,6 +1154,60 @@ impl HeadlessServer {
         }
     }
 
+    fn submit_codex_chat(
+        &self,
+        client_id: u64,
+        request: &protocol::CodexChatSubmit,
+    ) -> Result<(), String> {
+        let inactive = || "Codex 会话已切换或退出。消息未发送。".to_owned();
+        if self.handoff_in_progress
+            || !self
+                .clients
+                .get(&client_id)
+                .is_some_and(ClientConnection::is_active_shell_client)
+            || (self.app.state.popup_pane.is_some()
+                && self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id))
+        {
+            return Err(inactive());
+        }
+        let (ws, id) = self
+            .app
+            .parse_pane_id(&request.pane_id)
+            .ok_or_else(inactive)?;
+        if !self.shell_client_views_pane(client_id, ws, id) {
+            return Err(inactive());
+        }
+        let runtime = self
+            .app
+            .state
+            .runtime_for_pane_in_workspace(&self.app.terminal_runtimes, ws, id)
+            .ok_or_else(inactive)?;
+        if !runtime.codex_chat_binding_is_current(&request.binding) {
+            return Err(inactive());
+        }
+        if request.text.trim().is_empty()
+            || request.text.len() > protocol::MAX_CHAT_INPUT
+            || request
+                .text
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+        {
+            return Err("消息为空、超过 64 KiB 或包含终端控制字符。".into());
+        }
+        if self.app.state.workspaces[ws]
+            .terminal_id(id)
+            .and_then(|id| self.app.state.terminals.get(id))
+            .is_some_and(|terminal| terminal.state == crate::detect::AgentState::Blocked)
+            || !runtime.codex_composer_empty()
+        {
+            return Err("请先在左侧 Codex 完成当前交互或清空草稿，再发送消息。".into());
+        }
+        let bytes = app::codex_chat_submission(runtime, &request.text);
+        runtime
+            .try_send_bytes(bytes.into())
+            .map_err(|_| "终端输入队列暂不可用，请重试。".into())
+    }
+
     fn stage_client_clipboard_image(
         &self,
         client_id: u64,
@@ -2356,6 +2410,19 @@ impl HeadlessServer {
                         data: token,
                     },
                 )
+            }
+            ServerEvent::CodexChatSubmit { client_id, request } => {
+                let error = self.submit_codex_chat(client_id, &request).err();
+                let result = protocol::CodexChatResult { request, error };
+                self.send_to_client(
+                    client_id,
+                    ServerMessage::EndpointControl {
+                        kind: protocol::CODEX_CHAT_RESULT.into(),
+                        data: serde_json::to_string(&result)
+                            .expect("serialize Codex acknowledgment"),
+                    },
+                );
+                false
             }
             ServerEvent::ClientShellPaneInput {
                 client_id,

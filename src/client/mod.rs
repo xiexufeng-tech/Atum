@@ -904,6 +904,70 @@ async fn run_client_loop(
             event => event,
         };
         match event {
+            ClientLoopEvent::DesktopChatFocus {
+                endpoint_id,
+                pane_id,
+                binding,
+            } => {
+                let Some(shell) = state.shell.as_mut() else {
+                    continue;
+                };
+                if pending_activation.is_some()
+                    || write_stream.active_id() != &endpoint_id
+                    || !shell
+                        .desktop_chat_panels(state.reported_size.0, state.reported_size.1)
+                        .iter()
+                        .any(|panel| {
+                            panel.pane_id == pane_id
+                                && panel.binding == binding
+                                && panel.endpoint_id == endpoint_id
+                        })
+                {
+                    continue;
+                }
+                let outcome = shell::ClientShellInput {
+                    actions: shell
+                        .focus_endpoint_target(shell::ClientEndpointFocusTarget::Pane(pane_id)),
+                    ..Default::default()
+                };
+                if finish_client_shell_input(
+                    &mut state,
+                    outcome,
+                    None,
+                    &mut write_stream,
+                    &mut pending_activation,
+                    &mut endpoint_commands,
+                    &mut prefix_input_source,
+                    &mut scheduled_activation,
+                )? {
+                    return Ok(());
+                }
+            }
+            ClientLoopEvent::DesktopChatSend {
+                endpoint_id,
+                pane_id,
+                binding,
+                text,
+            } => {
+                let error = if pending_activation.is_some()
+                    || write_stream.active_id() != &endpoint_id
+                    || !write_stream.active_surface_available()
+                {
+                    Some("连接已切换。消息未发送。".to_owned())
+                } else {
+                    let request = crate::protocol::codex_chat_submit(
+                        pane_id.clone(),
+                        binding.clone(),
+                        text.clone(),
+                    );
+                    write_to_server(&mut write_stream, &request)
+                        .err()
+                        .map(|err| err.to_string())
+                };
+                if let (Some(error), Some(host)) = (error, desktop::current()) {
+                    host.chat_submit_result(endpoint_id, pane_id, binding, text, Some(error));
+                }
+            }
             ClientLoopEvent::HostPower(event) => {
                 if supervisors.host_power_event(event, now) {
                     write_stream.resume_health(now);
@@ -2204,6 +2268,40 @@ async fn run_client_loop(
                         if state.shell.is_some() {
                             state.pane_keyboard_report_all = enabled;
                             sync_client_shell_keyboard_report_all(&mut state)?;
+                        }
+                    }
+                    ServerMessage::EndpointControl { kind, data }
+                        if kind == crate::protocol::CODEX_CHAT_RESULT =>
+                    {
+                        let Ok(result) =
+                            serde_json::from_str::<crate::protocol::CodexChatResult>(&data)
+                        else {
+                            continue;
+                        };
+                        let request = result.request;
+                        if let Some(host) = desktop::current() {
+                            host.chat_submit_result(
+                                endpoint_id,
+                                request.pane_id,
+                                request.binding,
+                                request.text,
+                                result.error,
+                            );
+                        } else if let Some(shell) = state.shell.as_mut() {
+                            if endpoint_id == *write_stream.active_id()
+                                && shell.codex_chat_submit_result(
+                                    &request.pane_id,
+                                    &request.binding,
+                                    &request.text,
+                                    result.error.as_deref(),
+                                )
+                            {
+                                if let Some(frame) =
+                                    shell.compose(state.reported_size.0, state.reported_size.1)
+                                {
+                                    state.present_frame(frame);
+                                }
+                            }
                         }
                     }
                     ServerMessage::EndpointControl { kind, data } => {

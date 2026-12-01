@@ -12,6 +12,8 @@ pub(super) struct Desktop {
     pub(super) marked: String,
     pub(super) insertion: std::ops::Range<usize>,
     images: images::Scene,
+    pub(super) panels: chat::Panels,
+    pub(super) terminal_buttons: std::collections::HashSet<MouseButton>,
     pub(super) input: mpsc::UnboundedSender<ClientLoopEvent>,
     dimensions: Geometry,
     source: crate::platform::RealPrefixInputSource,
@@ -59,9 +61,32 @@ impl Desktop {
                         Effect::Paint => {
                             if let Some(frame) = latest.lock().unwrap().take() {
                                 view.images.update(&frame.graphics.images, window);
+                                view.panels.present(
+                                    frame.chat_panels,
+                                    &view.input,
+                                    &view.focus,
+                                    window,
+                                    cx,
+                                );
                                 view.frame = Some(Arc::new(frame.frame));
                             }
                             cx.notify();
+                        }
+                        Effect::ChatSubmitResult {
+                            endpoint_id,
+                            pane_id,
+                            binding,
+                            text,
+                            error,
+                        } => {
+                            view.panels.submit_result(
+                                endpoint_id,
+                                pane_id,
+                                binding,
+                                text,
+                                error,
+                                cx,
+                            );
                         }
                         Effect::AsciiInput(active) => {
                             if active {
@@ -109,6 +134,8 @@ impl Desktop {
         Self {
             focus,
             images: images::Scene::default(),
+            panels: chat::Panels::default(),
+            terminal_buttons: Default::default(),
             frame: None,
             dimensions,
             source: Default::default(),
@@ -180,12 +207,23 @@ impl Render for Desktop {
         let marked = self.marked.clone();
         let light = self.light;
         let images = self.images.visible.clone();
-        let mut root = div()
+        let root = div()
             .size_full()
             .overflow_hidden()
             .relative()
             .bg(rgb(paint::background(light)))
-            .text_color(rgb(paint::foreground(light)))
+            .text_color(rgb(paint::foreground(light)));
+        if let Some(error) = &self.error {
+            return root.child(
+                div()
+                    .absolute()
+                    .p_4()
+                    .child(format!("会话连接已结束：{error}")),
+            );
+        }
+        let mut terminal = div()
+            .absolute()
+            .size_full()
             .track_focus(&self.focus)
             .on_drop(cx.listener(|view, paths: &gpui::ExternalPaths, _, _| {
                 let _ = view
@@ -197,30 +235,34 @@ impl Render for Desktop {
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_scroll_wheel(cx.listener(Self::scroll));
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
-            root = root
+            terminal = terminal
                 .on_mouse_down(button, cx.listener(Self::mouse_down))
                 .on_mouse_up(button, cx.listener(Self::mouse_up))
                 .on_mouse_up_out(button, cx.listener(Self::mouse_up));
         }
-        if let Some(error) = &self.error {
-            return root.child(div().p_4().child(format!("会话连接已结束：{error}")));
-        }
         if frame.is_none() {
-            root = root.child(div().absolute().p_4().child("正在连接会话…"));
+            terminal = terminal.child(div().absolute().p_4().child("正在连接会话…"));
         }
         root.child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, cx| {
-                    if text_input {
-                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
-                    }
-                    if let Some(frame) = frame {
-                        paint::frame(&frame, &marked, &images, light, bounds, window, cx);
-                    }
-                },
-            )
-            .size_full(),
+            terminal.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        if text_input {
+                            window.handle_input(
+                                &focus,
+                                ElementInputHandler::new(bounds, entity),
+                                cx,
+                            );
+                        }
+                        if let Some(frame) = frame {
+                            paint::frame(&frame, &marked, &images, light, bounds, window, cx);
+                        }
+                    },
+                )
+                .size_full(),
+            ),
         )
+        .children(self.panels.elements())
     }
 }

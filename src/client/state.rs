@@ -562,7 +562,11 @@ impl ClientState {
                     .is_some_and(shell::ClientShellState::native_command_keys),
             );
             self.repaint_pending = false;
-            return host.present(frame_data.into());
+            let mut frame = frame_data.into();
+            if let Some(shell) = &self.shell {
+                frame.chat_panels = shell.desktop_chat_panels(frame.width, frame.height);
+            }
+            return host.present(frame);
         }
         self.try_present_frame_to(&mut io::stdout(), frame_data)
     }
@@ -578,6 +582,7 @@ impl ClientState {
         let frame_output::ComposedFrame {
             frame: mut frame_data,
             graphics,
+            ..
         } = frame_data.into();
         // With capture enabled, host OSC 8 can intercept Ctrl-click before plugins.
         // Keep semantic links internally and restore native links when capture is off.

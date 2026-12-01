@@ -8,6 +8,7 @@ pub(super) struct TextEditor {
     cursor: usize,
     replace_on_type: bool,
     killed: String,
+    multiline: bool,
 }
 
 impl std::ops::Deref for TextEditor {
@@ -35,6 +36,13 @@ impl TextEditor {
         editor.insert(text);
         editor.replace_on_type = replace_on_type;
         editor
+    }
+
+    pub fn multiline() -> Self {
+        Self {
+            multiline: true,
+            ..Self::default()
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -75,9 +83,9 @@ impl TextEditor {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
                     }
-                    normalized.push(' ');
+                    normalized.push(if self.multiline { '\n' } else { ' ' });
                 }
-                '\n' | '\t' => normalized.push(' '),
+                '\n' | '\t' => normalized.push(if self.multiline { ch } else { ' ' }),
                 ch if !ch.is_control() => normalized.push(ch),
                 _ => {}
             }
@@ -241,10 +249,11 @@ impl TextEditor {
         if width == 0 {
             return ("", 0);
         }
+        let display_width = |g: &str| if g == "\n" || g == "\t" { 1 } else { g.width() };
         let mut start = self.cursor;
         let mut cells = 0;
         for (index, grapheme) in self.text[..self.cursor].grapheme_indices(true).rev() {
-            let next = cells + grapheme.width();
+            let next = cells + display_width(grapheme);
             if next >= usize::from(width) {
                 break;
             }
@@ -254,7 +263,7 @@ impl TextEditor {
         let mut end = self.cursor;
         let mut used = cells;
         for (index, grapheme) in self.text[self.cursor..].grapheme_indices(true) {
-            used += grapheme.width();
+            used += display_width(grapheme);
             if used > usize::from(width) {
                 break;
             }
@@ -278,7 +287,18 @@ pub(super) fn render(
     for x in area.x..area.right() {
         buffer[(x, area.y)].set_symbol(" ").set_style(style);
     }
-    buffer.set_stringn(area.x, area.y, text, usize::from(area.width), style);
+    let display = if editor.multiline && text.contains(['\n', '\t']) {
+        std::borrow::Cow::Owned(text.replace('\n', "↵").replace('\t', "→"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    buffer.set_stringn(
+        area.x,
+        area.y,
+        display.as_ref(),
+        usize::from(area.width),
+        style,
+    );
     Some(crate::protocol::CursorState {
         x: area.x + cursor,
         y: area.y,

@@ -1777,6 +1777,9 @@ impl ClientShellState {
             outcome.repaint = true;
             return;
         }
+        if self.chat_mouse(mouse, outcome) {
+            return;
+        }
         if self.scroll_in_progress_selection(mouse, outcome) {
             return;
         }

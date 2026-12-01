@@ -62,6 +62,15 @@ impl Desktop {
     }
     pub(super) fn key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
+        if k.key == "f6"
+            && !e.is_held
+            && k.modifiers == Modifiers::default()
+            && self.panels.focus_chat(w, cx)
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if k.modifiers.platform && k.key == "w" {
             w.remove_window();
             cx.stop_propagation();
@@ -114,15 +123,24 @@ impl Desktop {
     pub(super) fn mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, _: &mut Context<Self>) {
         self.focus.focus(w);
         if let Some(b) = button(e.button) {
+            self.terminal_buttons.insert(e.button);
             self.mouse(MouseEventKind::Down(b), e.position, e.modifiers);
         }
     }
     pub(super) fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if !self.terminal_buttons.remove(&e.button) {
+            return;
+        }
         if let Some(b) = button(e.button) {
             self.mouse(MouseEventKind::Up(b), e.position, e.modifiers);
         }
     }
     pub(super) fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, _: &mut Context<Self>) {
+        if e.pressed_button
+            .is_some_and(|button| !self.terminal_buttons.contains(&button))
+        {
+            return;
+        }
         self.mouse(
             e.pressed_button
                 .and_then(button)

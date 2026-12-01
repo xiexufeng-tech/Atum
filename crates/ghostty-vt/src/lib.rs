@@ -1315,6 +1315,33 @@ impl Terminal {
         Ok(())
     }
 
+    /// Read one styled terminal row, including scrollback, without changing the viewport.
+    /// Returns whether this row wraps onto the next row.
+    pub fn visit_styled_screen_row(
+        &self,
+        y: u32,
+        mut visit: impl FnMut(u16, CellWide, &[u32], CellStyle),
+    ) -> Result<bool, Error> {
+        let mut grid = self.grid_ref(ghostty_screen_point(0, y))?;
+        let (wraps, _) = grid_ref_wrap_state(&grid)?;
+        let mut text = Vec::new();
+        for x in 0..self.cols()? {
+            grid.x = x;
+            grid_ref_graphemes_into(&grid, &mut text)?;
+            let wide = grid_ref_wide(&grid)?;
+            let mut style = ffi::GhosttyStyle {
+                size: mem::size_of::<ffi::GhosttyStyle>(),
+                ..Default::default()
+            };
+            // The grid reference and output structure are valid for this cell.
+            unsafe {
+                ffi::ghostty_grid_ref_style(&grid, &mut style).into_result()?;
+            }
+            visit(x, wide, &text, style.into());
+        }
+        Ok(wraps)
+    }
+
     pub fn screen_text_rows_range(
         &self,
         start_row: usize,

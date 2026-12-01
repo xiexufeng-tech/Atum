@@ -26,6 +26,8 @@ use crate::render_signal::RenderSignal;
 
 mod agent_detection;
 mod background_agent;
+mod codex_composer;
+mod codex_live;
 mod cursor;
 mod input;
 mod kitty_keyboard;
@@ -802,6 +804,16 @@ struct ProcessProbeResult {
     process_name: Option<String>,
 }
 
+impl ProcessProbeResult {
+    fn codex_pid(&self, shell: u32) -> Option<u32> {
+        // An inherited ATUM_AGENT hint alone cannot authorize chat input.
+        if self.agent != Some(Agent::Codex) {
+            return None;
+        }
+        crate::codex_transcript::foreground_pid(shell)
+    }
+}
+
 fn agent_hint_for_foreground_job_members(
     job: &crate::platform::ForegroundJob,
     read_hint: impl Fn(u32) -> Option<Agent>,
@@ -935,6 +947,9 @@ fn spawn_basic_detection_task(
     full_lifecycle_authority_active: Arc<AtomicBool>,
     self_reported_agent_active: Arc<AtomicBool>,
     state_events: mpsc::Sender<AppEvent>,
+    codex_chat: crate::codex_transcript::Monitor,
+    render_dirty: Arc<RenderSignal>,
+    render_notify: Arc<Notify>,
 ) -> (
     tokio::task::AbortHandle,
     Arc<Notify>,
@@ -1055,6 +1070,13 @@ fn spawn_basic_detection_task(
                 let had_process_probe = has_process_probe;
                 has_process_probe = true;
                 let probe = probe_foreground_process(pid, foreground_pgid);
+                codex_chat.observe(
+                    pid,
+                    probe.codex_pid(pid),
+                    &render_dirty,
+                    &render_notify,
+                    &content_seq,
+                );
                 let process_group_id = probe.process_group_id;
                 let tracked_process_group_id =
                     process_group_for_change_tracking(foreground_pgid, process_group_id);
@@ -1498,6 +1520,8 @@ async fn run_terminal_compression_task(
 /// Dropping this aborts async tasks and closes the PTY. An already-running bounded
 /// compression step may finish before releasing its terminal reference.
 pub struct PaneRuntime {
+    last_composer_input: Cell<Option<(u64, std::time::Instant)>>,
+    codex_chat: crate::codex_transcript::Monitor,
     pane_id: PaneId,
     terminal: Arc<PaneTerminal>,
     io: PaneRuntimeIo,
@@ -2647,6 +2671,7 @@ impl PaneRuntime {
 
         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
+        let codex_chat = crate::codex_transcript::Monitor::default();
         let (detect_handle, detect_reset_notify, pending_release) = spawn_basic_detection_task(
             pane_id,
             child_pid.clone(),
@@ -2656,9 +2681,14 @@ impl PaneRuntime {
             full_lifecycle_authority_active.clone(),
             self_reported_agent_active.clone(),
             events,
+            codex_chat.clone(),
+            render_dirty,
+            render_notify,
         );
 
         Ok(Self {
+            last_composer_input: Cell::new(None),
+            codex_chat,
             pane_id,
             terminal,
             io,
@@ -2694,7 +2724,7 @@ impl PaneRuntime {
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
-        cmd: CommandBuilder,
+        mut cmd: CommandBuilder,
         spawn_error_message: &'static str,
         initial_state: SpawnInitialState<'_>,
         agent_detection: AgentDetection,
@@ -2723,6 +2753,11 @@ impl PaneRuntime {
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(0));
         let content_write_lock = Arc::new(Mutex::new(()));
 
+        let codex_chat = if agent_detection == AgentDetection::Enabled {
+            crate::codex_transcript::Monitor::for_command(&mut cmd)
+        } else {
+            crate::codex_transcript::Monitor::default()
+        };
         let spawned = crate::pty::backend::spawn_with_portable_pty(rows, cols, cmd)
             .inspect_err(|err| error!(pane = pane_id.raw(), err = %err, "{spawn_error_message}"))?;
 
@@ -2856,6 +2891,7 @@ impl PaneRuntime {
             let child_pid = child_pid.clone();
             let terminal = terminal.clone();
             let state_events = events.clone();
+            let codex_chat = codex_chat.clone();
             let text_content_seq = content_seq.clone();
             let detection_content_seq = detection_content_seq.clone();
             let full_lifecycle_authority_active_for_task = full_lifecycle_authority_active.clone();
@@ -3019,6 +3055,13 @@ impl PaneRuntime {
                         has_process_probe = true;
                         if pid > 0 {
                             let probe = probe_foreground_process(pid, foreground_pgid);
+                            codex_chat.observe(
+                                pid,
+                                probe.codex_pid(pid),
+                                &render_dirty,
+                                &render_notify,
+                                &text_content_seq,
+                            );
                             let process_name = probe.process_name;
                             let process_group_id = probe.process_group_id;
                             let tracked_process_group_id = process_group_for_change_tracking(
@@ -3273,6 +3316,8 @@ impl PaneRuntime {
         };
 
         Ok(Self {
+            last_composer_input: Cell::new(None),
+            codex_chat,
             pane_id,
             terminal,
             io,
@@ -3672,7 +3717,15 @@ impl PaneRuntime {
     }
 
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        self.io.try_send_bytes(bytes)
+        let revision = (self.codex_chat_active()
+            && codex_composer::input_may_edit_composer(&bytes))
+        .then(|| self.content_seq());
+        self.io.try_send_bytes(bytes)?;
+        if let Some(revision) = revision {
+            self.last_composer_input
+                .set(Some((revision, std::time::Instant::now())));
+        }
+        Ok(())
     }
 
     /// Preflight a complete API command without changing input queue semantics.
@@ -3697,8 +3750,15 @@ impl PaneRuntime {
         delay: std::time::Duration,
         deadline: Option<std::time::Instant>,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
-        self.io
-            .queue_user_input_submission(text, enter, delay, deadline)
+        let revision = self.codex_chat_active().then(|| self.content_seq());
+        let receiver = self
+            .io
+            .queue_user_input_submission(text, enter, delay, deadline)?;
+        if let Some(revision) = revision {
+            self.last_composer_input
+                .set(Some((revision, std::time::Instant::now() + delay)));
+        }
+        Ok(receiver)
     }
 
     pub fn try_send_paste(&self, text: String) -> Result<(), mpsc::error::TrySendError<Bytes>> {
@@ -3840,6 +3900,34 @@ impl PaneRuntime {
             .or_else(|| self.reported_cwd.lock().ok().and_then(|cwd| cwd.clone()))
     }
 
+    fn foreground_codex_pid(&self) -> Option<u32> {
+        crate::codex_transcript::foreground_pid(self.child_pid()?)
+    }
+
+    pub(crate) fn codex_chat(
+        &self,
+    ) -> Option<(
+        crate::codex_transcript::CodexChat,
+        crate::codex_transcript::TurnPreview,
+    )> {
+        self.codex_chat.snapshot()
+    }
+
+    pub(crate) fn codex_chat_active(&self) -> bool {
+        self.codex_chat.active()
+    }
+
+    pub(crate) fn codex_chat_binding_is_current(&self, binding: &str) -> bool {
+        self.child_pid()
+            .is_some_and(|shell| self.codex_chat.matches(binding, shell))
+    }
+
+    pub(crate) fn report_codex_rollout(&self, id: String, path: Option<std::path::PathBuf>) {
+        if let Some(pid) = self.foreground_codex_pid() {
+            self.codex_chat.reported(pid, id, path);
+        }
+    }
+
     pub fn child_pid(&self) -> Option<u32> {
         let pid = self.child_pid.load(Ordering::Acquire);
         (pid > 0).then_some(pid)
@@ -3935,6 +4023,9 @@ impl PaneRuntime {
             self.full_lifecycle_authority_active.clone(),
             self.self_reported_agent_active.clone(),
             events,
+            self.codex_chat.clone(),
+            Arc::new(RenderSignal::new()),
+            Arc::new(Notify::new()),
         );
         self.detect_handle = Some(handle);
         self.detect_reset_notify = reset;
@@ -4085,6 +4176,8 @@ impl PaneRuntime {
                 detect_reset_notify: Arc::new(Notify::new()),
                 pending_release: Arc::new(Mutex::new(None)),
                 preserve_processes_on_drop: true,
+                last_composer_input: Cell::new(None),
+                codex_chat: Default::default(),
                 compression,
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
             },
@@ -5416,6 +5509,8 @@ mod tests {
         ));
         let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
         let runtime = PaneRuntime {
+            last_composer_input: Cell::new(None),
+            codex_chat: Default::default(),
             self_reported_agent_active: Arc::new(AtomicBool::new(false)),
             cwd_process_exited: Arc::new(AtomicBool::new(false)),
             persistence_cwd: Mutex::new(None),
@@ -5456,6 +5551,8 @@ mod tests {
         ));
         let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
         let runtime = PaneRuntime {
+            last_composer_input: Cell::new(None),
+            codex_chat: Default::default(),
             self_reported_agent_active: Arc::new(AtomicBool::new(false)),
             cwd_process_exited: Arc::new(AtomicBool::new(false)),
             persistence_cwd: Mutex::new(None),

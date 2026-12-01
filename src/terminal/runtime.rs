@@ -590,6 +590,35 @@ impl TerminalRuntime {
         self.0.foreground_cwd()
     }
 
+    pub(crate) fn codex_live_reply(&self, question: &str) -> Option<String> {
+        self.0.codex_live_reply(question)
+    }
+
+    pub(crate) fn codex_chat(
+        &self,
+    ) -> Option<(
+        crate::codex_transcript::CodexChat,
+        crate::codex_transcript::TurnPreview,
+    )> {
+        self.0.codex_chat()
+    }
+
+    pub(crate) fn codex_composer_empty(&self) -> bool {
+        self.0.codex_composer_empty()
+    }
+
+    pub(crate) fn codex_chat_active(&self) -> bool {
+        self.0.codex_chat_active()
+    }
+
+    pub(crate) fn codex_chat_binding_is_current(&self, binding: &str) -> bool {
+        self.0.codex_chat_binding_is_current(binding)
+    }
+
+    pub(crate) fn report_codex_rollout(&self, id: String, path: Option<std::path::PathBuf>) {
+        self.0.report_codex_rollout(id, path)
+    }
+
     pub fn child_pid(&self) -> Option<u32> {
         self.0.child_pid()
     }

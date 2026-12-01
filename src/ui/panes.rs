@@ -36,6 +36,41 @@ fn terminal_inner_rect(rt: &TerminalRuntime, pane_inner: Rect, pane_scrollbars: 
     terminal_inner_rect_for(pane_inner, pane_scrollbars && !rt.alternate_screen_active())
 }
 
+/// The divider uses the outer frame's midpoint so clients can recover the exact
+/// split from the published pane and PTY rectangles, including a scrollbar gutter.
+pub(crate) fn codex_chat_rect(outer: Rect, inner: Rect) -> Option<Rect> {
+    if outer.width < 20 || inner.height < 3 {
+        return None;
+    }
+    let x = outer.x + outer.width / 2;
+    Some(Rect::new(x, inner.y, outer.right() - x - 1, inner.height))
+}
+
+pub(crate) fn published_codex_chat_rect(pane: &crate::protocol::PaneSurfacePane) -> Option<Rect> {
+    let outer = Rect::from(pane.rect);
+    let inner = Rect::from(pane.inner_rect);
+    let chat = codex_chat_rect(outer, inner)?;
+    // A primary-screen PTY may reserve one cell before the divider for its scrollbar.
+    (inner.right() <= chat.x && chat.x - inner.right() <= 1).then_some(chat)
+}
+
+pub(crate) fn codex_chat_geometry_changed(
+    pane: &crate::protocol::PaneSurfacePane,
+    active: bool,
+) -> bool {
+    let desired = active && codex_chat_rect(pane.rect.into(), pane.inner_rect.into()).is_some();
+    published_codex_chat_rect(pane).is_some() != desired
+}
+
+fn pane_terminal_region(rt: &TerminalRuntime, outer: Rect, inner: Rect) -> Rect {
+    if rt.codex_chat_active() {
+        if let Some(chat) = codex_chat_rect(outer, inner) {
+            return Rect::new(inner.x, inner.y, chat.x - inner.x, inner.height);
+        }
+    }
+    inner
+}
+
 fn terminal_inner_rect_for(pane_inner: Rect, scrollbar_gutter: bool) -> Rect {
     if !scrollbar_gutter || pane_inner.width <= 4 {
         return pane_inner;
@@ -326,6 +361,7 @@ pub(super) fn resize_tab_panes(
             runtime_for_tab_pane(app, terminal_runtimes, workspace_index, tab, focused_id)
         {
             let pane_inner = pane_inner_rect(area, zoomed_pane_borders(app, multi_pane));
+            let pane_inner = pane_terminal_region(rt, area, pane_inner);
             let inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
             if !app.direct_attach_resize_locks.contains(terminal_id) {
                 rt.resize(
@@ -350,6 +386,7 @@ pub(super) fn resize_tab_panes(
         if let Some((terminal_id, rt)) =
             runtime_for_tab_pane(app, terminal_runtimes, workspace_index, tab, info.id)
         {
+            let pane_inner = pane_terminal_region(rt, info.rect, pane_inner);
             let inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
             if !app.direct_attach_resize_locks.contains(terminal_id) {
                 rt.resize(
@@ -390,6 +427,7 @@ pub(super) fn compute_pane_infos_for_tab(
         let mut inner_rect = pane_inner;
         let mut scrollbar_rect = None;
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, focused_id) {
+            let pane_inner = pane_terminal_region(rt, area, pane_inner);
             (inner_rect, scrollbar_rect) =
                 stable_scrollbar_gutter(rt, pane_inner, app.pane_scrollbars);
             if resize_panes
@@ -428,6 +466,7 @@ pub(super) fn compute_pane_infos_for_tab(
         let mut inner_rect = pane_inner;
         let mut scrollbar_rect = None;
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id) {
+            let pane_inner = pane_terminal_region(rt, info.rect, pane_inner);
             (inner_rect, scrollbar_rect) =
                 stable_scrollbar_gutter(rt, pane_inner, app.pane_scrollbars);
             if resize_panes

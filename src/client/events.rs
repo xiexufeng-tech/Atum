@@ -4,6 +4,17 @@ use super::*;
 /// Internal events for the client event loop.
 pub(super) enum ClientLoopEvent {
     DesktopPasteImage,
+    DesktopChatFocus {
+        endpoint_id: endpoint::ClientEndpointId,
+        pane_id: String,
+        binding: String,
+    },
+    DesktopChatSend {
+        endpoint_id: endpoint::ClientEndpointId,
+        pane_id: String,
+        binding: String,
+        text: String,
+    },
     DesktopDrop(Vec<std::path::PathBuf>),
     DesktopInput(crate::raw_input::RawInputEvent),
     #[cfg(unix)]

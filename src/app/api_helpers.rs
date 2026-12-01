@@ -57,7 +57,7 @@ pub(super) fn encode_api_submission_parts(
     (text, runtime.encode_terminal_key(enter.into()))
 }
 
-pub(super) fn encode_api_submission(
+pub(crate) fn encode_api_submission(
     runtime: &crate::terminal::TerminalRuntime,
     text: &str,
 ) -> Vec<u8> {

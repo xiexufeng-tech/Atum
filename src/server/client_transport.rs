@@ -636,6 +636,10 @@ pub(crate) enum ServerEvent {
         cell_height_px: u32,
         pixel_mouse: bool,
     },
+    CodexChatSubmit {
+        client_id: u64,
+        request: protocol::CodexChatSubmit,
+    },
     /// A client-owned shell delivered semantic input to one stable pane target.
     ClientShellPaneInput {
         client_id: u64,
@@ -1482,6 +1486,14 @@ fn client_read_loop_with_endpoint_controls(
                         message,
                     },
                 }
+            }
+            ClientMessage::EndpointControl { kind, data }
+                if kind == protocol::CODEX_CHAT_SUBMIT =>
+            {
+                let Ok(request) = serde_json::from_str(&data) else {
+                    continue;
+                };
+                ServerEvent::CodexChatSubmit { client_id, request }
             }
             ClientMessage::EndpointControl { kind, data }
                 if kind == crate::protocol::endpoint::PRESENTATION_EFFECTS_SYNC_KIND =>

@@ -1,4 +1,5 @@
 //! GPUI runs on the main thread. The session client owns a separate Tokio loop.
+mod chat;
 mod images;
 mod input;
 mod paint;
@@ -7,6 +8,8 @@ mod view;
 use std::cell::OnceCell;
 use std::io;
 use std::sync::{Arc, Mutex};
+
+pub(crate) use chat::DesktopChatPanel;
 
 use super::ClientLoopEvent;
 use crate::protocol::FrameData;
@@ -23,6 +26,13 @@ enum Effect {
     Title(String),
     Theme(Option<bool>),
     AsciiInput(bool),
+    ChatSubmitResult {
+        endpoint_id: crate::client::endpoint::ClientEndpointId,
+        pane_id: String,
+        binding: String,
+        text: String,
+        error: Option<String>,
+    },
     End(io::Result<()>),
 }
 
@@ -102,6 +112,23 @@ impl Host {
     pub(super) fn command_keys(&self, active: bool) {
         self.command_keys
             .store(active, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn chat_submit_result(
+        &self,
+        endpoint_id: crate::client::endpoint::ClientEndpointId,
+        pane_id: String,
+        binding: String,
+        text: String,
+        error: Option<String>,
+    ) {
+        let _ = self.effects.send(Effect::ChatSubmitResult {
+            endpoint_id,
+            pane_id,
+            binding,
+            text,
+            error,
+        });
     }
 
     pub(super) fn ascii_input(&self, enabled: bool) {

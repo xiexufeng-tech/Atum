@@ -515,6 +515,10 @@ impl HeadlessServer {
                             )
                             .is_some_and(|runtime| {
                                 runtime.alternate_screen_active() != pane.alternate_screen_active
+                                    || crate::ui::codex_chat_geometry_changed(
+                                        pane,
+                                        runtime.codex_chat_active(),
+                                    )
                             })
                     })
                 });

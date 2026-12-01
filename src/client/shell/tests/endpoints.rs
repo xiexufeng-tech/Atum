@@ -515,6 +515,7 @@ fn state_with_scrollable_agents() -> (ClientShellState, ClientEndpointId) {
             .agents
             .iter()
             .map(|agent| ClientShellPane {
+                codex_chat: None,
                 pane_id: agent.pane_id.clone(),
                 focused: agent.focused,
                 ..projection.panes[0].clone()
@@ -1601,6 +1602,7 @@ fn current_workspace_or_blocked_keeps_foreign_attention_only() {
         },
     ];
     remote.panes.push(ClientShellPane {
+        codex_chat: None,
         pane_id: "pane_2".into(),
         focused: false,
         ..remote.panes[0].clone()

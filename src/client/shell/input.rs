@@ -193,6 +193,10 @@ impl ClientShellState {
     }
 
     fn prepare_committed_text(&mut self, text: &str, outcome: &mut ClientShellInput) -> bool {
+        if self.insert_chat_text(text) {
+            outcome.repaint = true;
+            return true;
+        }
         if !(self.mode == ClientShellMode::Navigate && self.workspace_preview_action_blocked())
             && self.insert_copy_search_text(text)
         {
@@ -509,7 +513,7 @@ impl ClientShellState {
             crate::input::RepeatPlan::Forwarded(target) => {
                 let pane_blocked_by_popup = matches!(&target, ClientInputTarget::Pane(_))
                     && (self.popup_pending || self.popup_terminal_id.is_some());
-                if !pane_blocked_by_popup {
+                if !pane_blocked_by_popup && !self.chat_input_active() {
                     self.push_pane_key(target, key, outcome);
                 }
             }
@@ -549,6 +553,9 @@ impl ClientShellState {
                 && self.workspace_preview_action_blocked())
         {
             return false;
+        }
+        if self.chat_input_active() {
+            return true;
         }
         if self.mode == ClientShellMode::Copy
             && self.overlay.is_none()
@@ -596,7 +603,9 @@ impl ClientShellState {
             return false;
         }
         if let Some(text) = read_clipboard_text() {
-            let inserted = self.insert_copy_search_text(&text) || self.insert_overlay_text(&text);
+            let inserted = self.insert_chat_text(&text)
+                || self.insert_copy_search_text(&text)
+                || self.insert_overlay_text(&text);
             outcome.repaint |= inserted;
         }
         true
@@ -674,6 +683,9 @@ impl ClientShellState {
                 if self.config.keybinds.matches_prefix(key) {
                     self.mode = ClientShellMode::Prefix;
                     outcome.repaint = true;
+                    return None;
+                }
+                if self.chat_key(key, outcome) {
                     return None;
                 }
                 self.focused_pane_id().map(ClientInputTarget::Pane)
@@ -1073,6 +1085,7 @@ impl ClientShellState {
                 ClientInputTarget::Pane(_) => None,
             }),
             popup_pending: self.popup_pending,
+            chat: self.chat.focused.clone(),
             retained_selection: self
                 .selection
                 .as_ref()
@@ -1089,6 +1102,9 @@ impl ClientShellState {
     pub(crate) fn clipboard_image_target(
         &self,
     ) -> Option<crate::protocol::ClientClipboardImageTarget> {
+        if self.chat_input_active() {
+            return None;
+        }
         if matches!(
             self.overlay,
             Some(
