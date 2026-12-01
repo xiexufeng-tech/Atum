@@ -4,6 +4,19 @@ use super::PaneRuntime;
 use crate::ghostty::{RenderState, RowCells, RowIterator};
 use std::time::Duration;
 
+#[derive(Clone, Copy)]
+pub(super) struct QueuedInput {
+    pub(super) revision: u64,
+    pub(super) queued: std::time::Instant,
+    pub(super) question_shortcut: bool,
+}
+
+impl QueuedInput {
+    pub(super) fn may_be_pending(self, revision: u64) -> bool {
+        self.revision == revision || self.queued.elapsed() < Duration::from_millis(120)
+    }
+}
+
 impl PaneRuntime {
     pub(crate) fn codex_composer_empty(&self) -> bool {
         let Ok(_output) = self.content_write_lock.lock() else {
@@ -13,9 +26,9 @@ impl PaneRuntime {
         if !observed.is_multiple_of(2) {
             return false;
         }
-        if let Some((revision, queued)) = self.last_composer_input.get() {
+        if let Some(input) = self.last_composer_input.get() {
             // A queued key is not necessarily reflected by the current terminal frame.
-            if observed == revision || queued.elapsed() < Duration::from_millis(120) {
+            if input.may_be_pending(observed) {
                 return false;
             }
         }

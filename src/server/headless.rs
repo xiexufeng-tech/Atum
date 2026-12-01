@@ -1185,6 +1185,9 @@ impl HeadlessServer {
         if !runtime.codex_chat_binding_is_current(&request.binding) {
             return Err(inactive());
         }
+        if let Some(answer) = &request.answer {
+            return runtime.answer_codex_question(&request.binding, answer);
+        }
         if request.text.trim().is_empty()
             || request.text.len() > protocol::MAX_CHAT_INPUT
             || request

@@ -11,9 +11,7 @@ pub(super) enum ClientLoopEvent {
     },
     DesktopChatSend {
         endpoint_id: endpoint::ClientEndpointId,
-        pane_id: String,
-        binding: String,
-        text: String,
+        request: crate::protocol::CodexChatSubmit,
     },
     DesktopDrop(Vec<std::path::PathBuf>),
     DesktopInput(crate::raw_input::RawInputEvent),

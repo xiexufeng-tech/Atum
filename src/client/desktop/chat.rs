@@ -1,8 +1,10 @@
 mod draft;
+mod question;
 
 use super::{ClientLoopEvent, CELL_HEIGHT, CELL_WIDTH};
 use crate::client::endpoint::ClientEndpointId;
-use crate::codex_transcript::{ChatMessage, ChatRole};
+use crate::codex_transcript::{ChatMessage, ChatQuestion, ChatRole};
+use crate::protocol::{CodexChatResult, CodexChatSubmit};
 use draft::Draft;
 use gpui::{
     canvas, div, fill, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context,
@@ -10,6 +12,7 @@ use gpui::{
     MouseButton, Pixels, Point, Render, ScrollHandle, StyledText, TextLayout, UTF16Selection,
     UnderlineStyle, Window,
 };
+use question::QuestionCard;
 use ratatui::layout::Rect;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -23,6 +26,7 @@ pub(crate) struct DesktopChatPanel {
     pub(crate) rect: Rect,
     pub(crate) focused: bool,
     pub(crate) messages: Vec<ChatMessage>,
+    pub(crate) question: Option<ChatQuestion>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -63,6 +67,7 @@ impl Panels {
                 cx.new(|cx| Chat::new(key.clone(), input.clone(), terminal.clone(), window, cx))
             });
             view.update(cx, |chat, cx| {
+                chat.present_question(p.question, cx);
                 if chat.messages != p.messages {
                     let at_bottom =
                         chat.history.max_offset().height + chat.history.offset().y <= px(2.);
@@ -103,6 +108,11 @@ impl Panels {
             visible.iter().any(|(other, _)| key == other)
                 || !view.read(cx).draft.text.is_empty()
                 || view.read(cx).pending.is_some()
+                || view
+                    .read(cx)
+                    .question
+                    .as_ref()
+                    .is_some_and(|card| card.awaiting_ack())
         });
         self.visible = visible;
     }
@@ -123,19 +133,22 @@ impl Panels {
     pub(super) fn submit_result(
         &self,
         endpoint_id: ClientEndpointId,
-        pane_id: String,
-        binding: String,
-        text: String,
-        error: Option<String>,
+        result: CodexChatResult,
         cx: &mut App,
     ) {
+        let CodexChatResult { request, error } = result;
         let key = Target {
             endpoint_id,
-            pane_id,
-            binding,
+            pane_id: request.pane_id,
+            binding: request.binding,
         };
         if let Some(view) = self.editors.get(&key) {
             view.update(cx, |chat, cx| {
+                if let Some(answer) = request.answer {
+                    chat.answer_result(answer, error, cx);
+                    return;
+                }
+                let text = request.text;
                 if chat
                     .pending
                     .as_ref()
@@ -174,6 +187,7 @@ struct Chat {
     terminal: FocusHandle,
     input: mpsc::UnboundedSender<ClientLoopEvent>,
     messages: Vec<ChatMessage>,
+    question: Option<QuestionCard>,
     history: ScrollHandle,
     composer: ScrollHandle,
     draft: Draft,
@@ -214,6 +228,7 @@ impl Chat {
             terminal,
             input,
             messages: Vec::new(),
+            question: None,
             history: ScrollHandle::new(),
             composer: ScrollHandle::new(),
             draft: Draft::default(),
@@ -227,6 +242,7 @@ impl Chat {
 
     fn submit(&mut self, cx: &mut Context<Self>) {
         if self.pending.is_some()
+            || self.question.is_some()
             || self.target.binding.is_empty()
             || self.draft.marked.is_some()
             || self.draft.text.trim().is_empty()
@@ -237,9 +253,12 @@ impl Chat {
             .input
             .send(ClientLoopEvent::DesktopChatSend {
                 endpoint_id: self.target.endpoint_id.clone(),
-                pane_id: self.target.pane_id.clone(),
-                binding: self.target.binding.clone(),
-                text: self.draft.text.clone(),
+                request: CodexChatSubmit {
+                    pane_id: self.target.pane_id.clone(),
+                    binding: self.target.binding.clone(),
+                    text: self.draft.text.clone(),
+                    answer: None,
+                },
             })
             .is_ok()
         {
@@ -266,6 +285,10 @@ impl Chat {
         let key = &event.keystroke;
         if key.modifiers.platform && key.key == "w" {
             window.remove_window();
+            return;
+        }
+        if self.question.is_some() {
+            self.question_key(event, window, cx);
             return;
         }
         if self.draft.marked.is_some() {
@@ -469,7 +492,7 @@ impl Render for Chat {
             .track_scroll(&self.history)
             .px(px(12.))
             .py(px(4.));
-        if self.messages.is_empty() {
+        if self.messages.is_empty() && self.question.is_none() {
             history = history.child(div().text_size(px(12.)).text_color(rgb(0x999999)).child(
                 if self.target.binding.is_empty() {
                     "正在连接 Codex 会话…"
@@ -558,20 +581,26 @@ impl Render for Chat {
                         .child(error),
                 )
             })
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_end()
-                    .gap(px(6.))
-                    .px(px(9.))
-                    .py(px(7.))
-                    .border_t_1()
-                    .border_color(rgb(0x444444))
-                    .bg(rgb(0x282828))
-                    .child(self.editor(window, cx))
-                    .child(send),
-            )
+            .map(|panel| {
+                if self.question.is_some() {
+                    panel.child(self.question_card(window, cx))
+                } else {
+                    panel.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_end()
+                            .gap(px(6.))
+                            .px(px(9.))
+                            .py(px(7.))
+                            .border_t_1()
+                            .border_color(rgb(0x444444))
+                            .bg(rgb(0x282828))
+                            .child(self.editor(window, cx))
+                            .child(send),
+                    )
+                }
+            })
     }
 }
 
@@ -616,6 +645,9 @@ impl EntityInputHandler for Chat {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.question.is_some() {
+            return;
+        }
         self.draft.replace(range, text);
         self.follow_caret = true;
         cx.notify();
@@ -629,6 +661,9 @@ impl EntityInputHandler for Chat {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.question.is_some() {
+            return;
+        }
         self.draft.compose(range, text, selected);
         self.follow_caret = true;
         cx.notify();

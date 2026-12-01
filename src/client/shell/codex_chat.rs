@@ -4,6 +4,9 @@ use crossterm::event::{KeyEventKind, KeyModifiers, MouseButton, MouseEvent, Mous
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 
+mod question;
+use question::{OptionHit, Picker, PickerHit};
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ChatTarget {
     pane_id: String,
@@ -14,6 +17,7 @@ pub(super) struct ChatHit {
     pub(super) target: ChatTarget,
     rect: Rect,
     max_scroll: usize,
+    picker: Option<PickerHit>,
 }
 
 struct Draft {
@@ -21,6 +25,7 @@ struct Draft {
     editor: TextEditor,
     // Zero follows new messages as they arrive.
     scroll_from_bottom: usize,
+    picker: Option<Picker>,
 }
 
 impl Default for Draft {
@@ -29,6 +34,7 @@ impl Default for Draft {
             editor: TextEditor::multiline(),
             pending: None,
             scroll_from_bottom: 0,
+            picker: None,
         }
     }
 }
@@ -37,6 +43,7 @@ impl Default for Draft {
 pub(super) struct ChatState {
     pub(super) focused: Option<ChatTarget>,
     drafts: HashMap<ChatTarget, Draft>,
+    pub(super) capture_answer_click: bool,
 }
 
 impl ChatState {
@@ -130,7 +137,24 @@ pub(super) fn render(
             .fg(palette.text)
             .add_modifier(Modifier::BOLD);
         buffer.set_stringn(x, rect.y, "Codex Chat", usize::from(width), title);
-        let body = Rect::new(x, rect.y + 1, width, rect.height.saturating_sub(2));
+        let mut body = Rect::new(x, rect.y + 1, width, rect.height.saturating_sub(2));
+        let picker = chat.question.as_ref().map(|prompt| {
+            let picker = draft.picker.get_or_insert_with(|| Picker::new(prompt));
+            if picker.id != prompt.id {
+                *picker = Picker::new(prompt);
+            }
+            let mut hit = question::render(prompt, picker, body, &mut buffer, palette);
+            body.height = hit.rect.y.saturating_sub(body.y);
+            for (index, option) in prompt.options.iter().enumerate() {
+                if let Some(rect) = question::native_option_rect(frame, area, pane, index, option) {
+                    hit.options.push(OptionHit { index, rect });
+                }
+            }
+            hit
+        });
+        if picker.is_none() {
+            draft.picker = None;
+        }
         let content = history(chat, palette);
         let max_scroll = content
             .line_count(width)
@@ -141,13 +165,31 @@ pub(super) fn render(
             .scroll((u16::try_from(top).unwrap_or(u16::MAX), 0))
             .render(body, &mut buffer);
         let editor = Rect::new(x, rect.bottom() - 1, width, 1);
-        let cursor = text_editor::render(
-            &mut buffer,
-            editor,
-            &draft.editor,
-            style.bg(palette.surface0),
-        );
-        if draft.editor.is_empty() && !focused {
+        let cursor = if let Some(picker) = &draft.picker {
+            let hint = if picker.pending.is_some() {
+                "正在提交回答…"
+            } else if focused {
+                "↑↓ 选择 · Enter 确认"
+            } else {
+                "F6 选择回答"
+            };
+            buffer.set_stringn(
+                editor.x,
+                editor.y,
+                hint,
+                usize::from(width),
+                Style::default().fg(palette.subtext0),
+            );
+            None
+        } else {
+            text_editor::render(
+                &mut buffer,
+                editor,
+                &draft.editor,
+                style.bg(palette.surface0),
+            )
+        };
+        if picker.is_none() && draft.editor.is_empty() && !focused {
             buffer.set_stringn(
                 editor.x,
                 editor.y,
@@ -173,6 +215,7 @@ pub(super) fn render(
             target,
             rect,
             max_scroll,
+            picker,
         });
     }
     hits
@@ -197,7 +240,9 @@ impl ClientShellState {
             .as_ref()
             .and_then(|target| self.chat.drafts.get_mut(target))
         {
-            draft.editor.insert(text);
+            if draft.picker.is_none() {
+                draft.editor.insert(text);
+            }
         }
         true
     }
@@ -230,6 +275,24 @@ impl ClientShellState {
         if toggle || key.code == KeyCode::Esc {
             if key.kind == KeyEventKind::Press {
                 self.chat.focused = None;
+            }
+        } else if let Some(hit) = self
+            .hits
+            .chats
+            .iter()
+            .find(|hit| hit.target == target)
+            .and_then(|hit| hit.picker.as_ref())
+        {
+            if let Some(picker) = self
+                .chat
+                .drafts
+                .get_mut(&target)
+                .and_then(|draft| draft.picker.as_mut())
+            {
+                if let Some(option) = picker.handle_key(key, hit) {
+                    let id = picker.id.clone();
+                    self.submit_chat_answer(&target, &id, option, outcome);
+                }
             }
         } else if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::empty() {
             if key.kind == KeyEventKind::Press
@@ -276,6 +339,73 @@ impl ClientShellState {
         true
     }
 
+    fn submit_chat_answer(
+        &mut self,
+        target: &ChatTarget,
+        id: &str,
+        option: usize,
+        outcome: &mut ClientShellInput,
+    ) {
+        let question = self
+            .snapshot
+            .as_deref()
+            .and_then(|snapshot| snapshot.panes.iter().find(|p| p.pane_id == target.pane_id))
+            .and_then(|p| p.codex_chat.as_ref())
+            .filter(|chat| chat.binding == target.binding)
+            .and_then(|chat| chat.question.as_ref());
+        if !question.is_some_and(|q| q.id == id && option < q.options.len()) {
+            return;
+        }
+        let Some(picker) = self
+            .chat
+            .drafts
+            .get_mut(target)
+            .and_then(|draft| draft.picker.as_mut())
+        else {
+            return;
+        };
+        if picker.id != id || picker.pending.is_some() {
+            return;
+        }
+        picker.selected = option;
+        picker.pending = Some(option);
+        outcome.requests.push(crate::protocol::codex_chat_answer(
+            target.pane_id.clone(),
+            target.binding.clone(),
+            id.to_owned(),
+            option,
+        ));
+    }
+
+    pub(crate) fn codex_chat_answer_result(
+        &mut self,
+        pane_id: &str,
+        binding: &str,
+        answer: &crate::protocol::CodexChatAnswer,
+        error: Option<&str>,
+    ) -> bool {
+        let target = ChatTarget {
+            pane_id: pane_id.to_owned(),
+            binding: binding.to_owned(),
+        };
+        let Some(picker) = self
+            .chat
+            .drafts
+            .get_mut(&target)
+            .and_then(|draft| draft.picker.as_mut())
+        else {
+            return false;
+        };
+        if picker.id != answer.question_id || picker.pending != Some(answer.option) {
+            return false;
+        }
+        if let Some(reason) = error {
+            picker.pending = None;
+            self.set_endpoint_error(reason);
+        }
+        true
+    }
+
     pub(crate) fn codex_chat_submit_result(
         &mut self,
         pane_id: &str,
@@ -304,6 +434,41 @@ impl ClientShellState {
 
     pub(super) fn chat_mouse(&mut self, mouse: MouseEvent, outcome: &mut ClientShellInput) -> bool {
         let point = (mouse.column, mouse.row);
+        if self.mode == ClientShellMode::Terminal
+            && mouse.modifiers.is_empty()
+            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        {
+            let answer = self.hits.chats.iter().find_map(|hit| {
+                let picker = hit.picker.as_ref()?;
+                let option = picker
+                    .options
+                    .iter()
+                    .find(|option| contains(option.rect, point))?;
+                Some((
+                    hit.target.clone(),
+                    picker.id.clone(),
+                    option.index,
+                    contains(hit.rect, point),
+                ))
+            });
+            if let Some((target, id, index, in_chat)) = answer {
+                self.chat.focused =
+                    (in_chat && !crate::client::desktop::is_native()).then(|| target.clone());
+                self.selection = None;
+                self.chat.capture_answer_click = true;
+                if self.focused_pane_id().as_ref() != Some(&target.pane_id) {
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                            pane_id: target.pane_id.clone(),
+                        }),
+                        outcome,
+                    );
+                }
+                self.submit_chat_answer(&target, &id, index, outcome);
+                outcome.repaint = true;
+                return true;
+            }
+        }
         let Some(hit) = self.hits.chats.iter().find(|hit| contains(hit.rect, point)) else {
             if matches!(mouse.kind, MouseEventKind::Down(_)) {
                 outcome.repaint |= self.chat.focused.take().is_some();
@@ -328,14 +493,24 @@ impl ClientShellState {
                     );
                 }
             }
-            MouseEventKind::ScrollUp => {
-                draft.scroll_from_bottom = draft
-                    .scroll_from_bottom
-                    .saturating_add(3)
-                    .min(hit.max_scroll);
-            }
-            MouseEventKind::ScrollDown => {
-                draft.scroll_from_bottom = draft.scroll_from_bottom.saturating_sub(3);
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let amount = if mouse.kind == MouseEventKind::ScrollUp {
+                    -3
+                } else {
+                    3
+                };
+                if let Some(picker) = draft
+                    .picker
+                    .as_mut()
+                    .filter(|_| hit.picker.as_ref().is_some_and(|p| contains(p.rect, point)))
+                {
+                    picker.scroll(amount);
+                } else {
+                    draft.scroll_from_bottom = draft
+                        .scroll_from_bottom
+                        .saturating_add_signed(-amount)
+                        .min(hit.max_scroll);
+                }
             }
             _ => return true,
         }
@@ -386,6 +561,7 @@ impl ClientShellState {
                     binding: chat.binding.clone(),
                     rect: hit.rect,
                     messages: chat.messages.clone(),
+                    question: chat.question.clone(),
                 })
             })
             .collect()

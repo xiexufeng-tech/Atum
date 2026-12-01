@@ -603,6 +603,14 @@ impl TerminalRuntime {
         self.0.codex_chat()
     }
 
+    pub(crate) fn answer_codex_question(
+        &self,
+        binding: &str,
+        answer: &crate::protocol::CodexChatAnswer,
+    ) -> Result<(), String> {
+        self.0.answer_codex_question(binding, answer)
+    }
+
     pub(crate) fn codex_composer_empty(&self) -> bool {
         self.0.codex_composer_empty()
     }

@@ -74,19 +74,9 @@ impl Desktop {
                         }
                         Effect::ChatSubmitResult {
                             endpoint_id,
-                            pane_id,
-                            binding,
-                            text,
-                            error,
+                            result,
                         } => {
-                            view.panels.submit_result(
-                                endpoint_id,
-                                pane_id,
-                                binding,
-                                text,
-                                error,
-                                cx,
-                            );
+                            view.panels.submit_result(endpoint_id, result, cx);
                         }
                         Effect::AsciiInput(active) => {
                             if active {

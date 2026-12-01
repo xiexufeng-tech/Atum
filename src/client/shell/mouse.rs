@@ -681,6 +681,17 @@ impl ClientShellState {
     /// Hit-test order determines which overlapping control receives the event;
     /// the sidebar toggle takes precedence over the agent scrollbar beneath it.
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, outcome: &mut ClientShellInput) {
+        if self.chat.capture_answer_click {
+            match mouse.kind {
+                MouseEventKind::Drag(MouseButton::Left) => return,
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.chat.capture_answer_click = false;
+                    return;
+                }
+                MouseEventKind::Down(MouseButton::Left) => self.chat.capture_answer_click = false,
+                _ => {}
+            }
+        }
         self.update_link_hover(mouse, outcome);
         let point = (mouse.column, mouse.row);
         if self.mode == ClientShellMode::Navigate

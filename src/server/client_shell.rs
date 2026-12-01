@@ -167,35 +167,36 @@ pub(super) fn snapshot_with_completions(
             let right_click_passthrough = target
                 .and_then(|(ws, id)| app.state.workspaces.get(ws)?.pane_state(id))
                 .is_some_and(|pane| pane.right_click_passthrough);
-            let codex_chat =
-                target
-                    .filter(|_| focused_tab_id.as_deref() == Some(&pane.tab_id))
-                    .and_then(|(ws, id)| {
-                        app.state
-                            .runtime_for_pane_in_workspace(&app.terminal_runtimes, ws, id)
-                    })
-                    .and_then(|runtime| {
-                        use crate::codex_transcript::{ChatMessage, ChatRole, TurnPreview};
-                        let (mut chat, preview) = runtime.codex_chat()?;
-                        if let Some(last) = chat.messages.last().filter(|m| {
-                            preview != TurnPreview::Inactive && m.role == ChatRole::User
-                        }) {
-                            let text =
-                                if pane.agent_status == crate::api::schema::AgentStatus::Blocked {
-                                    "等待终端确认…".to_owned()
-                                } else {
-                                    (preview == TurnPreview::PlainReply)
-                                        .then(|| runtime.codex_live_reply(&last.text))
-                                        .flatten()
-                                        .unwrap_or_else(|| "Codex 正在处理…".into())
-                                };
-                            chat.messages.push(ChatMessage {
-                                role: ChatRole::Activity,
-                                text,
-                            });
-                        }
-                        Some(chat)
-                    });
+            let codex_chat = target
+                .filter(|_| focused_tab_id.as_deref() == Some(&pane.tab_id))
+                .and_then(|(ws, id)| {
+                    app.state
+                        .runtime_for_pane_in_workspace(&app.terminal_runtimes, ws, id)
+                })
+                .and_then(|runtime| {
+                    use crate::codex_transcript::{ChatMessage, ChatRole, TurnPreview};
+                    let (mut chat, preview) = runtime.codex_chat()?;
+                    if let Some(last) = chat.messages.last().filter(|m| {
+                        chat.question.is_none()
+                            && preview != TurnPreview::Inactive
+                            && m.role == ChatRole::User
+                    }) {
+                        let text = if pane.agent_status == crate::api::schema::AgentStatus::Blocked
+                        {
+                            "等待终端确认…".to_owned()
+                        } else {
+                            (preview == TurnPreview::PlainReply)
+                                .then(|| runtime.codex_live_reply(&last.text))
+                                .flatten()
+                                .unwrap_or_else(|| "Codex 正在处理…".into())
+                        };
+                        chat.messages.push(ChatMessage {
+                            role: ChatRole::Activity,
+                            text,
+                        });
+                    }
+                    Some(chat)
+                });
             protocol::ClientShellPane {
                 codex_chat,
                 pane_id,
@@ -707,6 +708,7 @@ mod tests {
                 right_click_passthrough: false,
                 codex_chat: Some(CodexChat {
                     binding: n.to_string(),
+                    question: None,
                     messages: vec![
                         ChatMessage {
                             role: ChatRole::User,

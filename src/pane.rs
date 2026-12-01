@@ -28,6 +28,8 @@ mod agent_detection;
 mod background_agent;
 mod codex_composer;
 mod codex_live;
+mod codex_question;
+pub(crate) use codex_question::matches_label as codex_option_label_matches;
 mod cursor;
 mod input;
 mod kitty_keyboard;
@@ -1520,7 +1522,7 @@ async fn run_terminal_compression_task(
 /// Dropping this aborts async tasks and closes the PTY. An already-running bounded
 /// compression step may finish before releasing its terminal reference.
 pub struct PaneRuntime {
-    last_composer_input: Cell<Option<(u64, std::time::Instant)>>,
+    last_composer_input: Cell<Option<codex_composer::QueuedInput>>,
     codex_chat: crate::codex_transcript::Monitor,
     pane_id: PaneId,
     terminal: Arc<PaneTerminal>,
@@ -3723,7 +3725,11 @@ impl PaneRuntime {
         self.io.try_send_bytes(bytes)?;
         if let Some(revision) = revision {
             self.last_composer_input
-                .set(Some((revision, std::time::Instant::now())));
+                .set(Some(codex_composer::QueuedInput {
+                    revision,
+                    queued: std::time::Instant::now(),
+                    question_shortcut: false,
+                }));
         }
         Ok(())
     }
@@ -3756,7 +3762,11 @@ impl PaneRuntime {
             .queue_user_input_submission(text, enter, delay, deadline)?;
         if let Some(revision) = revision {
             self.last_composer_input
-                .set(Some((revision, std::time::Instant::now() + delay)));
+                .set(Some(codex_composer::QueuedInput {
+                    revision,
+                    queued: std::time::Instant::now() + delay,
+                    question_shortcut: false,
+                }));
         }
         Ok(receiver)
     }
@@ -3910,7 +3920,11 @@ impl PaneRuntime {
         crate::codex_transcript::CodexChat,
         crate::codex_transcript::TurnPreview,
     )> {
-        self.codex_chat.snapshot()
+        let (mut chat, preview, questions) = self.codex_chat.snapshot()?;
+        chat.question = self
+            .codex_question(&questions)
+            .and_then(|q| self.codex_chat.present_question(&chat.binding, q));
+        Some((chat, preview))
     }
 
     pub(crate) fn codex_chat_active(&self) -> bool {

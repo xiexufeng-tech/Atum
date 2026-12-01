@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{ChatMessage, ChatRole};
+use super::{ChatMessage, ChatQuestion, ChatRole};
 
 const MAX_LINE: usize = 4 * 1024 * 1024;
 const MAX_BATCH: u64 = 4 * 1024 * 1024;
@@ -76,6 +76,8 @@ pub(super) struct Reader {
     current_user_confirmed: bool,
     plain_turn: bool,
     pub(super) messages: Vec<ChatMessage>,
+    pub(super) questions: Vec<ChatQuestion>,
+    question_call: Option<String>,
 }
 
 impl Reader {
@@ -116,6 +118,7 @@ impl Reader {
         self.skipping_line = false;
         self.last_format = None;
         self.messages.clear();
+        self.clear_questions();
         self.turn_active = false;
         self.current_user_confirmed = false;
         self.plain_turn = false;
@@ -133,6 +136,13 @@ impl Reader {
 
     pub(super) fn id(&self) -> Option<&str> {
         self.selected.as_ref().map(|(_, id)| id.as_str())
+    }
+
+    pub(super) fn question_cursor(&self) -> Option<(PathBuf, u64)> {
+        if self.questions.is_empty() || self.skipping_line || !self.partial.is_empty() {
+            return None;
+        }
+        Some((self.selected.as_ref()?.0.clone(), self.offset))
     }
 
     /// Keep a byte cursor and retain unfinished records across reads. Large tool
@@ -183,11 +193,99 @@ impl Reader {
         Ok((changed, self.offset < length))
     }
 
+    fn clear_questions(&mut self) -> bool {
+        self.questions.clear();
+        self.question_call.take().is_some()
+    }
+
+    fn question_event(&mut self, record: &Value) -> bool {
+        let payload = &record["payload"];
+        match (record["type"].as_str(), payload["type"].as_str()) {
+            (Some("response_item"), Some("function_call"))
+                if matches!(
+                    payload["name"].as_str(),
+                    Some("request_user_input" | "functions.request_user_input")
+                ) =>
+            {
+                let Some(args) = payload["arguments"]
+                    .as_str()
+                    .filter(|s| s.len() <= 32 * 1024)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                else {
+                    return self.clear_questions();
+                };
+                self.set_questions(payload, &args)
+            }
+            (Some("event_msg"), Some("request_user_input")) => self.set_questions(payload, payload),
+            (Some("response_item"), Some("function_call_output"))
+                if self
+                    .question_call
+                    .as_deref()
+                    .is_some_and(|id| payload["call_id"] == id) =>
+            {
+                self.clear_questions()
+            }
+            (
+                Some("event_msg"),
+                Some(
+                    "task_started" | "turn_started" | "task_complete" | "turn_complete"
+                    | "turn_aborted" | "thread_rolled_back",
+                ),
+            ) => self.clear_questions(),
+            _ => false,
+        }
+    }
+
+    fn set_questions(&mut self, payload: &Value, arguments: &Value) -> bool {
+        let Some(call) = payload["call_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+        else {
+            return self.clear_questions();
+        };
+        let Ok(mut questions) =
+            serde_json::from_value::<Vec<ChatQuestion>>(arguments["questions"].clone())
+        else {
+            return self.clear_questions();
+        };
+        // The native widget accepts single-digit shortcuts. Its final optional
+        // "None of the above" row is discovered on the live screen.
+        if questions.is_empty()
+            || questions.len() > 9
+            || questions.iter().any(|q| {
+                q.question.trim().is_empty()
+                    || q.question.len() > 4096
+                    || q.header.len() > 512
+                    || q.options.len() > 8
+                    || q.options.iter().any(|o| {
+                        o.label.trim().is_empty()
+                            || o.label.len() > 512
+                            || o.description.len() > 2048
+                    })
+            })
+        {
+            return self.clear_questions();
+        }
+        for (index, q) in questions.iter_mut().enumerate() {
+            q.id = format!("{call}:{index}");
+            for option in &mut q.options {
+                option.row = None;
+            }
+        }
+        if self.question_call.as_deref() == Some(call) && self.questions == questions {
+            return false;
+        }
+        self.question_call = Some(call.to_owned());
+        self.questions = questions;
+        true
+    }
+
     fn event(&mut self, id: &str, record: &Value) -> bool {
         let payload = &record["payload"];
         if payload["thread_id"].as_str().is_some_and(|v| v != id) {
             return false;
         }
+        let question_changed = self.question_event(record);
         // Once a tool or reasoning item enters this turn, its terminal output
         // must never be mistaken for a plain assistant reply.
         if self.turn_active && self.plain_turn {
@@ -211,16 +309,16 @@ impl Reader {
             }
         }
         if record["type"] != "event_msg" {
-            return false;
+            return question_changed;
         }
         match payload["type"].as_str() {
             Some("task_started" | "turn_started") => {
                 self.current_user_confirmed = false;
                 self.plain_turn = true;
-                return !std::mem::replace(&mut self.turn_active, true);
+                return !std::mem::replace(&mut self.turn_active, true) || question_changed;
             }
             Some("task_complete" | "turn_complete" | "turn_aborted") => {
-                return std::mem::take(&mut self.turn_active);
+                return std::mem::take(&mut self.turn_active) || question_changed;
             }
             _ => {}
         }
@@ -236,10 +334,10 @@ impl Reader {
                 self.messages.truncate(index);
             }
             self.last_format = None;
-            return count != 0;
+            return count != 0 || question_changed;
         }
         let Some((role, mut text, modern)) = visible_message(payload) else {
-            return false;
+            return question_changed;
         };
         if text.trim().is_empty() {
             return false;
@@ -316,6 +414,34 @@ mod tests {
 
     const FIRST: &str = "019abc00-afed-7100-0000-000000000001";
     const OTHER: &str = "019abc00-afed-7100-0000-000000000002";
+
+    #[test]
+    fn codex_question_tracks_call_identity_until_answer_abort_or_reset() {
+        let mut reader = Reader::default();
+        let event = |kind: &str| json!({"type":"event_msg","payload":{"type":kind}});
+        let questions = json!({"questions":[{"id":"theme","header":"主题","question":"选择主题？",
+            "options":[{"label":"蓝色","description":"蓝色界面"}]}]});
+        let call = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input",
+            "call_id":"call_123","arguments":questions.to_string()}});
+        for ending in [
+            event("turn_aborted"),
+            event("task_complete"),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call_123"}}),
+            event("thread_rolled_back"),
+        ] {
+            reader.event(FIRST, &event("task_started"));
+            assert!(reader.event(FIRST, &call));
+            assert_eq!(reader.questions[0].id, "call_123:0");
+            assert_eq!(reader.questions[0].options[0].label, "蓝色");
+            let other = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"different"}});
+            assert!(!reader.event(FIRST, &other));
+            assert!(reader.event(FIRST, &ending));
+            assert!(reader.questions.is_empty());
+        }
+        reader.event(FIRST, &call);
+        reader.reset();
+        assert!(reader.questions.is_empty());
+    }
 
     #[test]
     fn codex_live_turn_omits_tool_and_reasoning_text_and_stops_on_abort() {

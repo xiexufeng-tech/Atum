@@ -945,9 +945,7 @@ async fn run_client_loop(
             }
             ClientLoopEvent::DesktopChatSend {
                 endpoint_id,
-                pane_id,
-                binding,
-                text,
+                request,
             } => {
                 let error = if pending_activation.is_some()
                     || write_stream.active_id() != &endpoint_id
@@ -955,17 +953,18 @@ async fn run_client_loop(
                 {
                     Some("连接已切换。消息未发送。".to_owned())
                 } else {
-                    let request = crate::protocol::codex_chat_submit(
-                        pane_id.clone(),
-                        binding.clone(),
-                        text.clone(),
-                    );
-                    write_to_server(&mut write_stream, &request)
+                    write_to_server(&mut write_stream, &request.to_message())
                         .err()
                         .map(|err| err.to_string())
                 };
                 if let (Some(error), Some(host)) = (error, desktop::current()) {
-                    host.chat_submit_result(endpoint_id, pane_id, binding, text, Some(error));
+                    host.chat_submit_result(
+                        endpoint_id,
+                        crate::protocol::CodexChatResult {
+                            request,
+                            error: Some(error),
+                        },
+                    );
                 }
             }
             ClientLoopEvent::HostPower(event) => {
@@ -2278,30 +2277,35 @@ async fn run_client_loop(
                         else {
                             continue;
                         };
-                        let request = result.request;
-                        if let Some(host) = desktop::current() {
-                            host.chat_submit_result(
-                                endpoint_id,
-                                request.pane_id,
-                                request.binding,
-                                request.text,
-                                result.error,
-                            );
-                        } else if let Some(shell) = state.shell.as_mut() {
-                            if endpoint_id == *write_stream.active_id()
-                                && shell.codex_chat_submit_result(
-                                    &request.pane_id,
-                                    &request.binding,
-                                    &request.text,
-                                    result.error.as_deref(),
-                                )
-                            {
+                        let host = desktop::current();
+                        if let Some(shell) = state.shell.as_mut() {
+                            let request = &result.request;
+                            let repaint = endpoint_id == *write_stream.active_id()
+                                && match &request.answer {
+                                    Some(answer) => shell.codex_chat_answer_result(
+                                        &request.pane_id,
+                                        &request.binding,
+                                        answer,
+                                        result.error.as_deref(),
+                                    ),
+                                    None if host.is_none() => shell.codex_chat_submit_result(
+                                        &request.pane_id,
+                                        &request.binding,
+                                        &request.text,
+                                        result.error.as_deref(),
+                                    ),
+                                    None => false,
+                                };
+                            if repaint {
                                 if let Some(frame) =
                                     shell.compose(state.reported_size.0, state.reported_size.1)
                                 {
                                     state.present_frame(frame);
                                 }
                             }
+                        }
+                        if let Some(host) = host {
+                            host.chat_submit_result(endpoint_id, result);
                         }
                     }
                     ServerMessage::EndpointControl { kind, data } => {

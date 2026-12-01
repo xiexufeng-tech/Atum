@@ -28,9 +28,27 @@ pub(crate) struct ChatMessage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ChatOption {
+    pub(crate) label: String,
+    pub(crate) description: String,
+    #[serde(default)]
+    pub(crate) row: Option<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ChatQuestion {
+    pub(crate) id: String,
+    pub(crate) header: String,
+    pub(crate) question: String,
+    pub(crate) options: Vec<ChatOption>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CodexChat {
     pub(crate) binding: String,
     pub(crate) messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub(crate) question: Option<ChatQuestion>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,11 +101,32 @@ impl SessionBinding {
     }
 }
 
+#[derive(Default)]
+struct QuestionPage {
+    current: Option<String>,
+    generation: u64,
+    submitted: bool,
+}
+
+impl QuestionPage {
+    fn present(&mut self, native_id: &str) -> String {
+        if self.current.as_deref() != Some(native_id) {
+            self.current = Some(native_id.to_owned());
+            self.generation += 1;
+            self.submitted = false;
+        }
+        format!("{native_id}:{}", self.generation)
+    }
+}
+
 struct Live {
     process: Process,
     chat: CodexChat,
     candidates: Vec<PathBuf>,
     preview: TurnPreview,
+    questions: Vec<ChatQuestion>,
+    question_page: QuestionPage,
+    question_cursor: Option<(PathBuf, u64)>,
     ready: bool,
     daemon_cursor: Option<(PathBuf, u64)>,
     work: tokio::task::AbortHandle,
@@ -168,9 +207,13 @@ impl Monitor {
                 preview: TurnPreview::Inactive,
                 ready: state.binding.last_session.is_none(),
                 daemon_cursor: None,
+                questions: Vec::new(),
+                question_page: QuestionPage::default(),
+                question_cursor: None,
                 chat: CodexChat {
                     binding,
                     messages: Vec::new(),
+                    question: None,
                 },
                 work: work.abort_handle(),
             });
@@ -189,13 +232,60 @@ impl Monitor {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> Option<(CodexChat, TurnPreview)> {
+    pub(crate) fn snapshot(&self) -> Option<(CodexChat, TurnPreview, Vec<ChatQuestion>)> {
         self.0
             .lock()
             .unwrap()
             .live
             .as_ref()
-            .map(|live| (live.chat.clone(), live.preview))
+            .map(|live| (live.chat.clone(), live.preview, live.questions.clone()))
+    }
+
+    pub(crate) fn present_question(
+        &self,
+        binding: &str,
+        mut question: ChatQuestion,
+    ) -> Option<ChatQuestion> {
+        let mut state = self.0.lock().unwrap();
+        let live = state.live.as_mut()?;
+        if !live.ready
+            || live.chat.binding != binding
+            || !live.questions.iter().any(|q| q.id == question.id)
+        {
+            return None;
+        }
+        question.id = live.question_page.present(&question.id);
+        Some(question)
+    }
+
+    pub(crate) fn set_question_submitted(&self, binding: &str, id: &str, submitted: bool) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let Some(live) = state.live.as_mut() else {
+            return false;
+        };
+        // A left-side keyboard answer may complete the tool and open a new,
+        // identically worded call before the next rollout poll. Do not send a
+        // digit based on an earlier file cursor.
+        if submitted
+            && !live.question_cursor.as_ref().is_some_and(|(path, offset)| {
+                path.metadata().is_ok_and(|meta| meta.len() == *offset)
+            })
+        {
+            return false;
+        }
+        let page = &mut live.question_page;
+        if live.chat.binding != binding
+            || !live.ready
+            || page.submitted == submitted
+            || !page
+                .current
+                .as_ref()
+                .is_some_and(|native| format!("{native}:{}", page.generation) == id)
+        {
+            return false;
+        }
+        page.submitted = submitted;
+        true
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -329,10 +419,12 @@ async fn follow(
                 || (reader.candidates.is_empty() && state.binding.last_session.is_none());
             let live = state.live.as_mut().unwrap();
             live.ready = ready;
+            live.question_cursor = reader.question_cursor();
             live.preview = reader.preview();
             let revision = content_seq.load(std::sync::atomic::Ordering::Acquire);
-            let refresh_preview =
-                live.preview == TurnPreview::PlainReply && revision != projected_revision;
+            let refresh_preview = (live.preview == TurnPreview::PlainReply
+                || !reader.questions.is_empty())
+                && revision != projected_revision;
             projected_revision = revision;
             live.daemon_cursor = if daemon_bound { log.cursor() } else { None };
             if live.candidates != reader.candidates {
@@ -341,6 +433,10 @@ async fn follow(
             if let Some(binding) = binding {
                 live.chat.binding = binding;
                 live.chat.messages.clone_from(&reader.messages);
+                if live.questions != reader.questions {
+                    live.questions.clone_from(&reader.questions);
+                    live.question_page.current = None;
+                }
             }
             if changed || switched || refresh_preview {
                 dirty.request_generic();
@@ -416,6 +512,63 @@ fn owned_files(shell: u32, process: Process) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_question_reservation_rejects_duplicates_revisits_and_stale_rollouts() {
+        let monitor = Monitor::default();
+        let record = tempfile::NamedTempFile::new().unwrap();
+        let questions: Vec<_> = (0..2)
+            .map(|index| ChatQuestion {
+                id: format!("call:{index}"),
+                header: String::new(),
+                question: "Same title".into(),
+                options: Vec::new(),
+            })
+            .collect();
+        let job = tokio::spawn(std::future::pending::<()>());
+        monitor.0.lock().unwrap().live = Some(Live {
+            process: Process { pid: 1, started: 1 },
+            chat: CodexChat {
+                binding: "current".into(),
+                messages: Vec::new(),
+                question: None,
+            },
+            candidates: Vec::new(),
+            preview: TurnPreview::StatusOnly,
+            ready: true,
+            daemon_cursor: None,
+            questions: questions.clone(),
+            question_page: QuestionPage::default(),
+            question_cursor: Some((record.path().to_owned(), 0)),
+            work: job.abort_handle(),
+        });
+
+        let present = |index: usize| {
+            monitor
+                .present_question("current", questions[index].clone())
+                .unwrap()
+                .id
+        };
+        let submit = |id: &str| monitor.set_question_submitted("current", id, true);
+        let first = present(0);
+        assert!(!monitor.set_question_submitted("old binding", &first, true));
+        assert!(submit(&first));
+        assert_eq!(first, present(0));
+        assert!(!submit(&first));
+        let second = present(1);
+        assert!(!submit(&first));
+        let revisited = present(0);
+        assert_ne!(revisited, first);
+        assert!(!submit(&first));
+        assert!(!submit(&second));
+        assert!(submit(&revisited));
+        // An unavailable PTY queue releases only the matching presentation.
+        assert!(monitor.set_question_submitted("current", &revisited, false));
+        assert!(submit(&revisited));
+        let second = present(1);
+        record.as_file().set_len(1).unwrap();
+        assert!(!submit(&second));
+    }
 
     #[test]
     fn first_rollout_preserves_composer_and_later_thread_changes_invalidate_it() {

@@ -28,10 +28,7 @@ enum Effect {
     AsciiInput(bool),
     ChatSubmitResult {
         endpoint_id: crate::client::endpoint::ClientEndpointId,
-        pane_id: String,
-        binding: String,
-        text: String,
-        error: Option<String>,
+        result: crate::protocol::CodexChatResult,
     },
     End(io::Result<()>),
 }
@@ -117,17 +114,11 @@ impl Host {
     pub(super) fn chat_submit_result(
         &self,
         endpoint_id: crate::client::endpoint::ClientEndpointId,
-        pane_id: String,
-        binding: String,
-        text: String,
-        error: Option<String>,
+        result: crate::protocol::CodexChatResult,
     ) {
         let _ = self.effects.send(Effect::ChatSubmitResult {
             endpoint_id,
-            pane_id,
-            binding,
-            text,
-            error,
+            result,
         });
     }
 

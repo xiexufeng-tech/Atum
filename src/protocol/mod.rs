@@ -13,23 +13,56 @@ pub(crate) const CODEX_CHAT_SUBMIT: &str = "chat.codex.submit.v1";
 pub(crate) const CODEX_CHAT_RESULT: &str = "chat.codex.result.v1";
 pub(crate) const MAX_CHAT_INPUT: usize = 64 * 1024;
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CodexChatAnswer {
+    pub question_id: String,
+    pub option: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexChatSubmit {
     pub pane_id: String,
     pub binding: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<CodexChatAnswer>,
+}
+
+impl CodexChatSubmit {
+    pub(crate) fn to_message(&self) -> ClientMessage {
+        ClientMessage::EndpointControl {
+            kind: CODEX_CHAT_SUBMIT.into(),
+            data: serde_json::to_string(self).expect("serialize Codex chat input"),
+        }
+    }
 }
 
 pub(crate) fn codex_chat_submit(pane_id: String, binding: String, text: String) -> ClientMessage {
-    let request = CodexChatSubmit {
+    CodexChatSubmit {
         pane_id,
         binding,
         text,
-    };
-    ClientMessage::EndpointControl {
-        kind: CODEX_CHAT_SUBMIT.into(),
-        data: serde_json::to_string(&request).expect("serialize Codex chat input"),
+        answer: None,
     }
+    .to_message()
+}
+
+pub(crate) fn codex_chat_answer(
+    pane_id: String,
+    binding: String,
+    question_id: String,
+    option: usize,
+) -> ClientMessage {
+    CodexChatSubmit {
+        pane_id,
+        binding,
+        text: String::new(),
+        answer: Some(CodexChatAnswer {
+            question_id,
+            option,
+        }),
+    }
+    .to_message()
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
