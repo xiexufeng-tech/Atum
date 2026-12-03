@@ -35,6 +35,8 @@ pub(crate) struct DesktopChatPanel {
     pub(crate) supports_image_input: bool,
     pub(crate) supports_file_input: bool,
     pub(crate) messages: Vec<ChatMessage>,
+    pub(crate) reading_history: bool,
+    pub(crate) history_error: Option<String>,
     pub(crate) thinking: bool,
     pub(crate) question: Option<ChatQuestion>,
     pub(crate) controls: Option<ControlBar>,
@@ -95,16 +97,30 @@ impl Panels {
                     cx.notify();
                 }
                 chat.present_question(p.question, cx);
+                if chat.history_error != p.history_error
+                    || chat.reading_history != p.reading_history
+                {
+                    chat.history_error = p.history_error;
+                    chat.reading_history = p.reading_history;
+                    cx.notify();
+                }
                 let messages_changed = chat.messages.iter().map(|row| &row.message).ne(&p.messages);
                 if messages_changed || chat.thinking != p.thinking {
                     let at_bottom =
                         chat.history.max_offset().height + chat.history.offset().y <= px(2.);
                     if messages_changed {
+                        if p.reading_history && !chat.messages.is_empty() {
+                            // Earlier pages are prepended. Keep the same message and pixel
+                            // offset under the reader, including for variable-height images.
+                            let (index, offset) = chat.history.logical_scroll_top();
+                            let added = p.messages.len().saturating_sub(chat.messages.len());
+                            chat.history_anchor = Some((index + added, offset));
+                        }
                         chat.messages =
                             MessageRow::update(std::mem::take(&mut chat.messages), p.messages, cx);
                     }
                     chat.thinking = p.thinking;
-                    if at_bottom {
+                    if at_bottom && !p.reading_history {
                         chat.history.scroll_to_bottom();
                     }
                     cx.notify();
@@ -206,6 +222,14 @@ impl Panels {
                         if chat.draft.text == request.text && chat.draft.marked.is_none() {
                             chat.draft = Draft::default();
                         }
+                        if chat.reading_history {
+                            let _ = chat.input.send(ClientLoopEvent::DesktopChatControl {
+                                endpoint_id: chat.target.endpoint_id.clone(),
+                                pane_id: chat.target.pane_id.clone(),
+                                binding: chat.target.binding.clone(),
+                                action: ChatControlAction::LiveMessages,
+                            });
+                        }
                         chat.history.scroll_to_bottom();
                     }
                     chat.error = error;
@@ -297,6 +321,9 @@ struct Chat {
     controls: Option<ControlBar>,
     question: Option<QuestionCard>,
     history: ScrollHandle,
+    history_anchor: Option<(usize, Pixels)>,
+    reading_history: bool,
+    history_error: Option<String>,
     composer: ScrollHandle,
     draft: Draft,
     attachments: Attachments,
@@ -345,6 +372,9 @@ impl Chat {
             controls: None,
             question: None,
             history: ScrollHandle::new(),
+            history_anchor: None,
+            reading_history: false,
+            history_error: None,
             composer: ScrollHandle::new(),
             draft: Draft::default(),
             attachments: Attachments::default(),
@@ -734,12 +764,49 @@ impl Chat {
 
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scroll = self.history.clone();
         let mut history = div()
+            .when_some(self.history_anchor.take(), |div, (index, offset)| {
+                div.on_children_prepainted(move |_, window, _| {
+                    if let Some(item) = scroll.bounds_for_item(index) {
+                        let y = scroll.bounds().top() - item.top() + offset;
+                        let position = scroll.offset();
+                        scroll.set_offset(point(
+                            position.x,
+                            y.clamp(-scroll.max_offset().height, px(0.)),
+                        ));
+                        window.refresh();
+                    }
+                })
+            })
             .id("history")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.history)
+            .on_scroll_wheel(cx.listener(|chat, e: &gpui::ScrollWheelEvent, _, _| {
+                if !chat.target.endpoint_id.is_local() || chat.target.binding.is_empty() {
+                    return;
+                }
+                let dy = e.delta.pixel_delta(px(CELL_HEIGHT)).y;
+                let offset = chat.history.offset().y;
+                let action = if dy > px(0.) && offset + dy >= px(-2.) {
+                    ChatControlAction::EarlierMessages
+                } else if dy < px(0.)
+                    && (chat.reading_history || chat.history_error.is_some())
+                    && chat.history.max_offset().height + offset + dy <= px(2.)
+                {
+                    ChatControlAction::LiveMessages
+                } else {
+                    return;
+                };
+                let _ = chat.input.send(ClientLoopEvent::DesktopChatControl {
+                    endpoint_id: chat.target.endpoint_id.clone(),
+                    pane_id: chat.target.pane_id.clone(),
+                    binding: chat.target.binding.clone(),
+                    action,
+                });
+            }))
             .px(px(12.))
             .py(px(4.));
         if self.messages.is_empty() && self.question.is_none() && !self.thinking {
@@ -852,7 +919,8 @@ impl Render for Chat {
             .when_some(
                 self.error
                     .clone()
-                    .or_else(|| self.controls.as_ref().and_then(|bar| bar.error.clone())),
+                    .or_else(|| self.controls.as_ref().and_then(|bar| bar.error.clone()))
+                    .or_else(|| self.history_error.clone()),
                 |panel, error| {
                     panel.child(
                         div()

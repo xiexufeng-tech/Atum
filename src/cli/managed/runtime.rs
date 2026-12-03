@@ -18,16 +18,25 @@ const START_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
 
 #[derive(Serialize, Deserialize)]
+struct ChatIdentity {
+    binding: String,
+    native_session_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Record {
     id: String,
     agent: String,
     cwd: PathBuf,
     pane_id: Option<String>,
     stopped: bool,
+    /// Last native conversation observed by a client. Absent in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat_identity: Option<ChatIdentity>,
     cached_status: Option<Value>,
 }
 
-pub(super) struct Session {
+pub(crate) struct Session {
     record: Record,
     dir: PathBuf,
     socket: PathBuf,
@@ -36,7 +45,7 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn create(agent: &str, cwd: &Path) -> Result<Self, Error> {
+    pub(crate) fn create(agent: &str, cwd: &Path, executable: &Path) -> Result<Self, Error> {
         let root = std::path::absolute(managed::sessions_dir())?;
         fs::create_dir_all(&root)?;
         let mut builder = tempfile::Builder::new();
@@ -69,6 +78,7 @@ impl Session {
                 cwd: cwd.to_owned(),
                 pane_id: None,
                 stopped: false,
+                chat_identity: None,
                 cached_status: None,
             },
             dir: dir.keep(),
@@ -77,7 +87,7 @@ impl Session {
             unpublished: true,
         };
         session.save()?;
-        if let Err(mut err) = session.start_daemon() {
+        if let Err(mut err) = session.start_daemon(executable) {
             if let Err(cleanup) = session.stop() {
                 err.message.push_str(&format!(
                     "; cleanup of {} failed: {}",
@@ -90,8 +100,8 @@ impl Session {
         Ok(session)
     }
 
-    fn start_daemon(&self) -> Result<(), Error> {
-        let mut command = autodetect::build_server_daemon_command(std::env::current_exe()?);
+    fn start_daemon(&self, executable: &Path) -> Result<(), Error> {
+        let mut command = autodetect::build_server_daemon_command(std::path::absolute(executable)?);
         self.configure_command(&mut command)?;
         crate::platform::launch_server_daemon_command(&mut command)
             .map_err(|err| Error::new("agent_server_start_failed", err.to_string()))?;
@@ -109,7 +119,7 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn open(id: &str) -> Result<Self, Error> {
+    pub(crate) fn open(id: &str) -> Result<Self, Error> {
         let missing = || Error::new("session_not_found", format!("Unknown agent session: {id}"));
         if !managed::valid_id(id) {
             return Err(missing());
@@ -145,19 +155,27 @@ impl Session {
         })
     }
 
-    pub(super) fn id(&self) -> &str {
+    pub(crate) fn id(&self) -> &str {
         &self.record.id
     }
 
-    pub(super) fn pane_id(&self) -> Option<&str> {
+    pub(crate) fn provider(&self) -> &str {
+        &self.record.agent
+    }
+
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.record.cwd
+    }
+
+    pub(crate) fn pane_id(&self) -> Option<&str> {
         self.record.pane_id.as_deref()
     }
 
-    pub(super) fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         self.record.stopped
     }
 
-    pub(super) fn client(&self) -> ApiClient {
+    pub(crate) fn client(&self) -> ApiClient {
         ApiClient::for_target(ConnectionTarget::SocketPath(self.socket.clone()))
     }
 
@@ -192,7 +210,7 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn running(&self) -> Result<bool, Error> {
+    pub(crate) fn running(&self) -> Result<bool, Error> {
         // Socket names can outlive a crash. Require the dedicated daemon's
         // lifetime lock before sending anything to an endpoint at that path.
         let lease = OpenOptions::new()
@@ -211,22 +229,55 @@ impl Session {
         }
     }
 
-    pub(super) fn activate(&mut self, pane_id: &str) -> Result<(), Error> {
+    pub(crate) fn activate(&mut self, pane_id: &str) -> Result<(), Error> {
         self.record.pane_id = Some(pane_id.to_owned());
         self.save()
     }
 
-    pub(super) fn publish(&mut self) -> Result<(), Error> {
+    pub(crate) fn publish(&mut self) -> Result<(), Error> {
         File::create_new(self.dir.join(managed::PUBLISHED_MARKER))?;
         self.unpublished = false;
         Ok(())
     }
 
-    pub(super) fn cached_status(&self) -> Option<&Value> {
+    pub(crate) fn chat_binding(&self) -> Option<&str> {
+        self.record
+            .chat_identity
+            .as_ref()
+            .map(|chat| chat.binding.as_str())
+    }
+
+    pub(crate) fn native_id_for_binding(&self, binding: &str) -> Option<&str> {
+        self.record
+            .chat_identity
+            .as_ref()
+            .filter(|chat| chat.binding == binding)?
+            .native_session_id
+            .as_deref()
+    }
+
+    pub(crate) fn cache_binding(
+        &mut self,
+        binding: &str,
+        native: Option<&str>,
+    ) -> Result<(), Error> {
+        if self.chat_binding() != Some(binding)
+            || (native.is_some() && self.native_id_for_binding(binding) != native)
+        {
+            self.record.chat_identity = Some(ChatIdentity {
+                binding: binding.to_owned(),
+                native_session_id: native.map(str::to_owned),
+            });
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cached_status(&self) -> Option<&Value> {
         self.record.cached_status.as_ref()
     }
 
-    pub(super) fn cache_status(&mut self, status: Value) -> Result<(), Error> {
+    pub(crate) fn cache_status(&mut self, status: Value) -> Result<(), Error> {
         self.record.cached_status = Some(status);
         self.save()
     }
@@ -242,7 +293,17 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn stop(&mut self) -> Result<(), Error> {
+    pub(crate) fn stop(&mut self) -> Result<(), Error> {
+        self.finish_stop(true)
+    }
+
+    /// A binding-specific shutdown has already been admitted by the daemon.
+    /// Wait on its lifetime lease without sending another shutdown request.
+    pub(crate) fn wait_for_stop(&mut self) -> Result<(), Error> {
+        self.finish_stop(false)
+    }
+
+    fn finish_stop(&mut self, request_shutdown: bool) -> Result<(), Error> {
         if self.is_stopped() {
             return Ok(());
         }
@@ -270,7 +331,7 @@ impl Session {
                     format!("Timed out stopping {}", self.id()),
                 ));
             }
-            if self.running()? {
+            if request_shutdown && self.running()? {
                 let client = socket_paths::derive_client_socket_from_api_socket(&self.socket);
                 let result = session::stop_socket_with_timeout(
                     self.socket.clone(),
@@ -318,6 +379,105 @@ impl Drop for Session {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn sdk_binding_failure_stops_unpublished_daemon_and_removes_record() {
+        use interprocess::local_socket::traits::Listener as _;
+        use std::io::{BufRead, BufReader, Write};
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = temp.path().join("agent-0123456789AB");
+        fs::create_dir(&dir).unwrap();
+        let socket = dir.join("s.sock");
+        let lease = create_lock(&dir, managed::DAEMON_LOCK).unwrap();
+        lease.lock().unwrap();
+        let listener = crate::ipc::bind_private_local_listener(&socket).unwrap();
+        let daemon = std::thread::spawn(move || {
+            loop {
+                let mut stream = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut stream).read_line(&mut line).unwrap();
+                if line.is_empty() {
+                    // Liveness probes do not send a request.
+                    continue;
+                }
+                let request: Value = serde_json::from_str(&line).unwrap();
+                match request["method"].as_str().unwrap() {
+                    "chat.snapshot" => {
+                        writeln!(stream, "{}", serde_json::json!({
+                            "id": request["id"],"error":{"code":"agent_not_found","message":"exited"}
+                        })).unwrap();
+                    }
+                    "server.stop" => {
+                        writeln!(
+                            stream,
+                            "{}",
+                            serde_json::json!({"id":request["id"],"result":{"type":"ok"}})
+                        )
+                        .unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected method {other}"),
+                }
+            }
+            drop(listener);
+            drop(lease);
+        });
+        let record = Record {
+            id: "agent-0123456789AB".into(),
+            agent: "codex".into(),
+            cwd: dir.clone(),
+            pane_id: Some("pane-1".into()),
+            stopped: false,
+            chat_identity: None,
+            cached_status: None,
+        };
+        let session = Session {
+            record,
+            dir: dir.clone(),
+            socket,
+            lock: Some(create_lock(&dir, managed::COMMAND_LOCK).unwrap()),
+            unpublished: true,
+        };
+        File::create_new(dir.join(managed::START_MARKER)).unwrap();
+        let err = crate::agent::AgentClient::finish_launch(session, Default::default(), false)
+            .unwrap_err();
+        assert_eq!(err.code, "agent_not_found");
+        daemon.join().unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn stopped_record_never_assigns_a_new_conversation_to_the_previous_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_owned();
+        let record = Record {
+            id: "agent-0123456789AB".into(),
+            agent: "codex".into(),
+            cwd: dir.clone(),
+            pane_id: Some("pane-1".into()),
+            stopped: false,
+            chat_identity: None,
+            cached_status: None,
+        };
+        let mut session = Session {
+            record,
+            socket: dir.join("s.sock"),
+            dir: dir.clone(),
+            lock: None,
+            unpublished: false,
+        };
+        create_lock(&dir, managed::DAEMON_LOCK).unwrap();
+        session.cache_binding("original", None).unwrap();
+        // The provider's /new changes the binding while retaining the managed ID.
+        session
+            .cache_binding("replacement", Some("new-id"))
+            .unwrap();
+        session.stop().unwrap();
+        assert_eq!(session.native_id_for_binding("original"), None);
+        assert_eq!(session.native_id_for_binding("replacement"), Some("new-id"));
+    }
+
     #[test]
     fn stop_is_idempotent_and_keeps_the_cached_reply() {
         let temp = tempfile::tempdir().unwrap();
@@ -330,6 +490,7 @@ mod tests {
                 cwd: dir.clone(),
                 pane_id: Some("test-pane".into()),
                 stopped: false,
+                chat_identity: None,
                 cached_status: Some(serde_json::json!({"last_reply": "finished"})),
             },
             socket: dir.join("s.sock"),

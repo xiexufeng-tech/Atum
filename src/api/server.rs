@@ -598,7 +598,38 @@ fn handle_request(
         );
     }
 
-    dispatch_to_app(request, api_tx, None, response_write_complete, None)
+    // Each API connection has its own worker. Provider file reads must never
+    // block the daemon event loop that handles terminal input and rendering.
+    let history = match request.method {
+        Method::ChatHistoryList(_) => crate::agent_history::list()
+            .map(|sessions| ResponseResult::ChatHistoryList { sessions }),
+        Method::ChatHistoryRead(params) => crate::agent_history::read(
+            &params.provider,
+            &params.session_id,
+            params.before.as_deref(),
+            params.limit,
+        )
+        .map(|page| ResponseResult::ChatHistoryPage { page }),
+        _ => return dispatch_to_app(request, api_tx, None, response_write_complete, None),
+    };
+    match history {
+        Ok(result) => serde_json::to_string(&SuccessResponse {
+            id: request.id,
+            result,
+        })
+        .unwrap(),
+        Err(error) => {
+            use crate::agent_history::HistoryError;
+            let code = match error {
+                HistoryError::InvalidInput(_) => "invalid_input",
+                HistoryError::NotFound => "history_not_found",
+                HistoryError::HistoryUnavailable => "history_unavailable",
+                HistoryError::CursorExpired => "cursor_expired",
+                HistoryError::Io(_) => "history_io",
+            };
+            error_response_json(request.id, code, error.to_string())
+        }
+    }
 }
 
 pub(crate) fn api_method_name(method: &Method) -> &'static str {

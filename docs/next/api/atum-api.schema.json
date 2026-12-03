@@ -1821,6 +1821,106 @@
           ],
           "type": "object"
         },
+        "ChatAnswerParams": {
+          "properties": {
+            "binding": {
+              "type": "string"
+            },
+            "custom_text": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "option": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "question_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "binding",
+            "question_id",
+            "option"
+          ],
+          "type": "object"
+        },
+        "ChatHistoryReadParams": {
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "provider",
+            "session_id",
+            "limit"
+          ],
+          "type": "object"
+        },
+        "ChatSendParams": {
+          "properties": {
+            "binding": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "paths": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "binding",
+            "text"
+          ],
+          "type": "object"
+        },
+        "ChatStopParams": {
+          "properties": {
+            "binding": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "binding"
+          ],
+          "type": "object"
+        },
         "ClientShellSurfaceSetParams": {
           "description": "Updates whether the requesting client shell receives and controls pane presentation.",
           "properties": {
@@ -6550,6 +6650,102 @@
             "params"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "chat.snapshot",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "chat.send",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ChatSendParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "chat.stop",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ChatStopParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "chat.answer",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ChatAnswerParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "chat.history.read",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/ChatHistoryReadParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "chat.history.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -7145,6 +7341,190 @@
             "blocked",
             "done",
             "unknown"
+          ],
+          "type": "string"
+        },
+        "Chat": {
+          "properties": {
+            "binding": {
+              "type": "string"
+            },
+            "control": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentControlState"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "messages": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/ChatMessage"
+              },
+              "type": "array"
+            },
+            "provider": {
+              "$ref": "#/schemas/success_response/$defs/ChatProvider"
+            },
+            "question": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChatQuestion"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "supports_file_input": {
+              "type": "boolean"
+            },
+            "supports_image_input": {
+              "type": "boolean"
+            },
+            "thinking": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "provider",
+            "binding",
+            "messages",
+            "thinking",
+            "supports_image_input",
+            "supports_file_input"
+          ],
+          "type": "object"
+        },
+        "ChatImage": {
+          "properties": {
+            "height": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "png_base64": {
+              "type": "string"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "png_base64",
+            "width",
+            "height"
+          ],
+          "type": "object"
+        },
+        "ChatMessage": {
+          "properties": {
+            "images": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/ChatImage"
+              },
+              "type": "array"
+            },
+            "role": {
+              "$ref": "#/schemas/success_response/$defs/ChatRole"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "role",
+            "text"
+          ],
+          "type": "object"
+        },
+        "ChatOption": {
+          "properties": {
+            "description": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "label",
+            "description"
+          ],
+          "type": "object"
+        },
+        "ChatProvider": {
+          "enum": [
+            "Codex",
+            "Claude",
+            "Antigravity"
+          ],
+          "type": "string"
+        },
+        "ChatQuestion": {
+          "properties": {
+            "advance_option": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "checked": {
+              "items": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "custom_option": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "header": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "multi_select": {
+              "type": "boolean"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/ChatOption"
+              },
+              "type": "array"
+            },
+            "question": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "header",
+            "question",
+            "options",
+            "multi_select",
+            "checked"
+          ],
+          "type": "object"
+        },
+        "ChatRole": {
+          "enum": [
+            "User",
+            "Assistant",
+            "Activity"
           ],
           "type": "string"
         },
@@ -7856,6 +8236,78 @@
             "layout_updated"
           ],
           "type": "string"
+        },
+        "HistoryMessage": {
+          "properties": {
+            "id": {
+              "description": "Opaque, session-scoped native record identity. Also accepted as a before cursor.",
+              "type": "string"
+            },
+            "images": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/ChatImage"
+              },
+              "type": "array"
+            },
+            "role": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "role",
+            "text",
+            "images"
+          ],
+          "type": "object"
+        },
+        "HistoryPage": {
+          "properties": {
+            "messages": {
+              "description": "Oldest to newest within this page.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/HistoryMessage"
+              },
+              "type": "array"
+            },
+            "next_cursor": {
+              "description": "Supply this as before to retrieve the preceding page.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "provider": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "provider",
+            "session_id",
+            "messages"
+          ],
+          "type": "object"
+        },
+        "HistorySession": {
+          "properties": {
+            "provider": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "provider",
+            "session_id"
+          ],
+          "type": "object"
         },
         "InstalledPluginInfo": {
           "properties": {
@@ -10847,6 +11299,79 @@
               },
               "required": [
                 "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "agent_status": {
+                  "$ref": "#/schemas/success_response/$defs/AgentStatus"
+                },
+                "chat": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/Chat"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "chat_snapshot",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agent_status",
+                "revision"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "sessions": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/HistorySession"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "chat_history_list",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "sessions"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "page": {
+                  "$ref": "#/schemas/success_response/$defs/HistoryPage"
+                },
+                "type": {
+                  "const": "chat_history_page",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "page"
               ],
               "type": "object"
             }

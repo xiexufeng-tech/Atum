@@ -12,6 +12,7 @@ categories = ["command-line-utilities"]
 [workspace]
 members = ["crates/ghostty-vt"]
 default-members = [".", "crates/ghostty-vt"]
+exclude = ["vendor/portable-pty"]
 
 [dependencies]
 gpui = "=0.2.2"
@@ -27,7 +28,7 @@ ctrlc = { version = "3", features = ["termination"] }
 interprocess = "2.4.2"
 jsonc-parser = { version = "0.33.1", default-features = false, features = ["cst", "serde_json"] }
 libc = "0.2"
-portable-pty = "=0.9.0"
+portable-pty = { path = "vendor/portable-pty" }
 png = "0.17"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 regex = "1"
@@ -46,9 +47,6 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-width = "0.2"
 unicode-segmentation = "1.13.1"
 schemars = { version = "1.2.1", features = ["derive"] }
-
-[patch.crates-io]
-portable-pty = { path = "vendor/portable-pty" }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"

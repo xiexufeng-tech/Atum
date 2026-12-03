@@ -1,21 +1,21 @@
 use super::*;
 
-const LIVE_HANDOFF_RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(6);
+const SHUTDOWN_RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(6);
 
-pub(super) fn wait_for_live_handoff_response_write(
+pub(super) fn wait_for_shutdown_response_write(
     response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
 ) {
     let Some(response_write_complete) = response_write_complete else {
         return;
     };
 
-    match response_write_complete.recv_timeout(LIVE_HANDOFF_RESPONSE_WRITE_TIMEOUT) {
+    match response_write_complete.recv_timeout(SHUTDOWN_RESPONSE_WRITE_TIMEOUT) {
         Ok(()) => {}
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            warn!("timed out waiting for live handoff response write; old server exiting");
+            warn!("timed out waiting for shutdown response write");
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            warn!("live handoff response writer disconnected; old server exiting");
+            warn!("shutdown response writer disconnected");
         }
     }
 }

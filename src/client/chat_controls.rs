@@ -32,6 +32,8 @@ pub(super) fn step_option(cursor: Option<usize>, count: usize, step: isize) -> O
 
 #[derive(Debug)]
 pub(crate) enum ChatControlAction {
+    EarlierMessages,
+    LiveMessages,
     Open(AgentControlKind),
     Choose { id: String, index: usize },
     Close,

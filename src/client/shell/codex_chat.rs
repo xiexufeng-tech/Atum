@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 use std::{ops::Range, time::Instant};
 
 mod controls;
+mod history;
 mod images;
 use crate::api::schema::AgentControlKind;
 use crate::client::chat_controls::{ChatControlAction, ChatControls};
@@ -39,6 +40,7 @@ struct Pending {
 }
 
 struct Draft {
+    history: history::History,
     controls: ChatControls,
     pending: Option<Pending>,
     attachments: Vec<DraftAttachment>,
@@ -53,6 +55,7 @@ struct Draft {
 impl Default for Draft {
     fn default() -> Self {
         Self {
+            history: Default::default(),
             controls: ChatControls::default(),
             editor: TextEditor::multiline(),
             pending: None,
@@ -142,29 +145,27 @@ fn panel_rect(pane: &crate::protocol::PaneSurfacePane, area: Rect) -> Option<Rec
 
 fn history<'a>(
     chat: &'a CodexChat,
-    draft: &mut Draft,
+    draft: &'a mut Draft,
     width: u16,
     palette: &Palette,
     thinking_frame: usize,
-) -> (Paragraph<'a>, Option<Range<usize>>) {
+) -> (Vec<Line<'a>>, Option<Range<usize>>) {
+    let messages = draft.history.rows(&chat.messages);
     draft.previews.prepare(
         width,
         palette.panel_bg,
-        chat.messages
-            .iter()
-            .flat_map(|message| &message.images)
-            .chain(
-                draft
-                    .attachments
-                    .iter()
-                    .filter_map(|item| item.preview.as_ref()),
-            ),
+        messages.iter().flat_map(|message| &message.images).chain(
+            draft
+                .attachments
+                .iter()
+                .filter_map(|item| item.preview.as_ref()),
+        ),
     );
     let mut lines = Vec::new();
     let heading = Style::default()
         .fg(palette.subtext0)
         .add_modifier(Modifier::BOLD);
-    for message in &chat.messages {
+    for message in messages {
         if !lines.is_empty() {
             lines.push(Line::default());
         }
@@ -175,7 +176,16 @@ fn history<'a>(
         };
         lines.push(Line::styled(label, heading));
         if !message.text.is_empty() {
-            lines.extend(message.text.split('\n').map(Line::raw));
+            for mut line in message.text.split('\n') {
+                // A single native JSONL record can contain megabytes of text.
+                // Each paragraph fragment must fit Ratatui's u16 row offset.
+                while line.len() > u16::MAX as usize {
+                    let end = line.floor_char_boundary(u16::MAX as usize);
+                    lines.push(Line::raw(&line[..end]));
+                    line = &line[end..];
+                }
+                lines.push(Line::raw(line));
+            }
         }
         for image in &message.images {
             lines.extend_from_slice(draft.previews.lines(image));
@@ -210,7 +220,48 @@ fn history<'a>(
         let after: usize = lines[index + 1..].iter().map(wrapped_height).sum();
         after..after + wrapped_height(&lines[index])
     });
-    (Paragraph::new(lines).wrap(wrap), thinking_rows_from_bottom)
+    (lines, thinking_rows_from_bottom)
+}
+
+/// Scroll offsets for a complete transcript can exceed the terminal widget's u16 limit.
+/// Accumulate rows from the bottom, then hand the widget only the visible lines.
+fn history_viewport(
+    lines: Vec<Line<'_>>,
+    body: Rect,
+    scroll_from_bottom: usize,
+) -> (Paragraph<'_>, usize, usize) {
+    let wrap = Wrap { trim: false };
+    let mut line_range = lines.len()..lines.len();
+    let mut local_scroll = 0;
+    let mut total: usize = 0;
+    let viewport_end = scroll_from_bottom.saturating_add(usize::from(body.height));
+    for (index, line) in lines.iter().enumerate().rev() {
+        let rows = Paragraph::new(line.clone())
+            .wrap(wrap)
+            .line_count(body.width);
+        let from_bottom = total;
+        total += rows;
+        if total > scroll_from_bottom && from_bottom < viewport_end {
+            if line_range.is_empty() {
+                line_range.end = index + 1;
+            }
+            line_range.start = index;
+            local_scroll = total.saturating_sub(viewport_end);
+        }
+    }
+    let max_scroll = total.saturating_sub(usize::from(body.height));
+    if scroll_from_bottom > max_scroll {
+        return (Paragraph::new(lines).wrap(wrap), total, 0);
+    }
+    let lines: Vec<_> = lines
+        .into_iter()
+        .skip(line_range.start)
+        .take(line_range.len())
+        .collect();
+    let paragraph = Paragraph::new(lines)
+        .wrap(wrap)
+        .scroll((local_scroll as u16, 0));
+    (paragraph, total, max_scroll - scroll_from_bottom)
 }
 
 pub(super) fn render(
@@ -277,9 +328,13 @@ pub(super) fn render(
             .as_ref()
             .and_then(|bar| bar.effort_read_only_reason.as_ref())
             .map(|reason| format!("思考程度只读 · {reason}"));
-        for text in [draft.controls.error.as_deref(), read_only.as_deref()]
-            .into_iter()
-            .flatten()
+        for text in [
+            draft.history.error.as_deref(),
+            draft.controls.error.as_deref(),
+            read_only.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             if body.height < 2 {
                 break;
@@ -313,18 +368,16 @@ pub(super) fn render(
         if picker.is_none() {
             draft.picker = None;
         }
-        let (content, thinking_rows) = history(chat, draft, width, palette, state.thinking_frame);
-        let height = content.line_count(width);
+        let scroll_from_bottom = draft.scroll_from_bottom;
+        let (lines, thinking_rows) = history(chat, draft, width, palette, state.thinking_frame);
+        let (content, height, top) = history_viewport(lines, body, scroll_from_bottom);
         let max_scroll = height.saturating_sub(usize::from(body.height));
-        draft.scroll_from_bottom = draft.scroll_from_bottom.min(max_scroll);
-        let top = u16::try_from(max_scroll - draft.scroll_from_bottom).unwrap_or(u16::MAX);
+        let scroll_from_bottom = scroll_from_bottom.min(max_scroll);
         let thinking_rect = thinking_rows.map_or(Rect::default(), |rows| {
-            let first = height
-                .saturating_sub(rows.end)
-                .saturating_sub(usize::from(top));
+            let first = height.saturating_sub(rows.end).saturating_sub(top);
             let end = height
                 .saturating_sub(rows.start)
-                .saturating_sub(usize::from(top))
+                .saturating_sub(top)
                 .min(usize::from(body.height));
             if first >= end {
                 return Rect::default();
@@ -337,7 +390,8 @@ pub(super) fn render(
                 (end - first) as u16,
             )
         });
-        content.scroll((top, 0)).render(body, &mut buffer);
+        content.render(body, &mut buffer);
+        draft.scroll_from_bottom = scroll_from_bottom;
         let mut editor = Rect::new(x, rect.bottom() - 1, width, 1);
         let mut attach_rect = Rect::default();
         if picker.is_none() && chat.supports_file_input && width >= 4 {
@@ -451,6 +505,14 @@ pub(super) fn render(
 }
 
 impl ClientShellState {
+    pub(crate) fn poll_chat_history(&mut self) -> bool {
+        let mut changed = false;
+        for draft in self.chat.drafts.values_mut() {
+            changed |= draft.history.complete();
+        }
+        changed
+    }
+
     pub(crate) fn tick_chat_thinking(&mut self, now: Instant) -> bool {
         if self
             .chat
@@ -786,6 +848,16 @@ impl ClientShellState {
                         } else {
                             draft.scroll_from_bottom.saturating_sub(rows)
                         };
+                        if self.active_endpoint_id.is_local() {
+                            if key.code == KeyCode::PageUp
+                                && draft.scroll_from_bottom == hit.max_scroll
+                            {
+                                draft.history.earlier(&target.binding);
+                            } else if key.code == KeyCode::PageDown && draft.scroll_from_bottom == 0
+                            {
+                                draft.history = Default::default();
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -917,6 +989,7 @@ impl ClientShellState {
         if let Some(reason) = error {
             self.set_endpoint_error(reason);
         } else {
+            draft.history = Default::default();
             draft.attachments.drain(..pending.attachment_count);
             if draft.editor.as_str() == pending.text {
                 draft.editor.clear();
@@ -1026,6 +1099,13 @@ impl ClientShellState {
                         .scroll_from_bottom
                         .saturating_add_signed(-amount)
                         .min(hit.max_scroll);
+                    if self.active_endpoint_id.is_local() {
+                        if amount < 0 && draft.scroll_from_bottom == hit.max_scroll {
+                            draft.history.earlier(&target.binding);
+                        } else if amount > 0 && draft.scroll_from_bottom == 0 {
+                            draft.history = Default::default();
+                        }
+                    }
                 }
             }
             _ => return true,
@@ -1103,7 +1183,24 @@ impl ClientShellState {
                     supports_image_input: chat.supports_image_input,
                     supports_file_input: chat.supports_file_input,
                     thinking: chat.thinking,
-                    messages: chat.messages.clone(),
+                    reading_history: self
+                        .chat
+                        .drafts
+                        .get(&hit.target)
+                        .is_some_and(|d| d.history.reading()),
+                    history_error: self
+                        .chat
+                        .drafts
+                        .get(&hit.target)
+                        .and_then(|d| d.history.error.clone()),
+                    messages: self
+                        .chat
+                        .drafts
+                        .get(&hit.target)
+                        .map_or(chat.messages.as_slice(), |draft| {
+                            draft.history.rows(&chat.messages)
+                        })
+                        .to_vec(),
                     controls: self
                         .chat
                         .drafts
@@ -1118,5 +1215,24 @@ impl ClientShellState {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod history_viewport_tests {
+    use super::*;
+
+    #[test]
+    fn viewport_after_65535_rows_shows_the_expected_lines() {
+        let mut lines = vec![Line::raw("x"); usize::from(u16::MAX) + 2];
+        lines.push(Line::raw("old"));
+        lines.push(Line::raw("new"));
+        let body = Rect::new(0, 0, 8, 2);
+        let (view, height, top) = history_viewport(lines, body, 0);
+        let mut buffer = Buffer::empty(body);
+        view.render(body, &mut buffer);
+        assert_eq!(top, height - 2);
+        assert_eq!(buffer[(0, 0)].symbol(), "o");
+        assert_eq!(buffer[(0, 1)].symbol(), "n");
     }
 }

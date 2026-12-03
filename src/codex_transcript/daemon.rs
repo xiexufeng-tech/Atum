@@ -361,7 +361,7 @@ fn find_rollout(home: &Path, message: &str) -> rusqlite::Result<Option<PathBuf>>
     rollout_for_thread(home, &id)
 }
 
-fn rollout_for_thread(home: &Path, id: &str) -> rusqlite::Result<Option<PathBuf>> {
+pub(super) fn rollout_for_thread(home: &Path, id: &str) -> rusqlite::Result<Option<PathBuf>> {
     let state = db(&home.join(STATE_DB))?;
     let path: Option<String> = state
         .query_row("SELECT rollout_path FROM threads WHERE id=?1", [&id], |r| {

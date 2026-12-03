@@ -95,7 +95,20 @@ impl ClientShellState {
         outcome: &mut ClientShellInput,
     ) {
         let target = ChatTarget { pane_id, binding };
-        self.chat_control(&target, action, outcome);
+        match action {
+            ChatControlAction::EarlierMessages | ChatControlAction::LiveMessages => {
+                if self.active_endpoint_id.is_local() {
+                    let draft = self.chat.drafts.entry(target.clone()).or_default();
+                    if matches!(action, ChatControlAction::EarlierMessages) {
+                        draft.history.earlier(&target.binding);
+                    } else {
+                        draft.history = Default::default();
+                    }
+                    outcome.repaint = true;
+                }
+            }
+            action => self.chat_control(&target, action, outcome),
+        }
     }
 
     pub(super) fn chat_control(

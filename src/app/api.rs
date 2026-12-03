@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 mod agent_view;
 mod agents;
+mod chat;
 pub(super) mod controls;
 mod env;
 mod integrations;
@@ -1124,6 +1125,20 @@ impl App {
             Method::TabRename(params) => return self.handle_tab_rename(request.id, params),
             Method::TabMove(params) => return self.handle_tab_move(request.id, params),
             Method::TabClose(target) => return self.handle_tab_close(request.id, target),
+            Method::ChatSnapshot(target) => {
+                return self.handle_chat_snapshot(request.id, &target.pane_id);
+            }
+            Method::ChatStop(_)
+            | Method::ChatSend(_)
+            | Method::ChatAnswer(_)
+            | Method::ChatHistoryList(_)
+            | Method::ChatHistoryRead(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "deferred_required",
+                    "chat request requires daemon dispatch",
+                );
+            }
             Method::AgentList(_) => return self.handle_agent_list(request.id),
             Method::AgentInspect(target) => return self.handle_agent_inspect(request.id, target),
             Method::AgentGet(target) => return self.handle_agent_get(request.id, target),

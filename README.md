@@ -101,6 +101,35 @@ atum agent approve "$id" --request "$token" --choice "$value"
 
 省略 `--cwd` 时使用当前目录。省略 `--model` 时使用 Agent 自身的配置。正式版和调试版分别管理各自的会话。
 
+## 从 Rust 或 FFI 宿主接入 Agent
+
+UI 工程可用 Cargo 直接依赖本仓库的 `atum` 包，并在自己的 FFI 层调用 `atum::agent`。本机路径依赖和 Git 依赖都支持。构建需要本项目使用的 Rust、Zig 和系统依赖。
+
+```toml
+[dependencies]
+atum = { git = "https://github.com/xiexufeng-tech/Atum.git" }
+```
+
+```rust
+use atum::agent::{AgentClient, Provider, RunOptions};
+
+fn send(atum_executable: &std::path::Path, cwd: &std::path::Path)
+    -> Result<atum::agent::AgentSession, atum::agent::Error>
+{
+    let client = AgentClient::new(atum_executable);
+    let run = client.run(RunOptions::new(Provider::Codex, cwd))?;
+    run.session.send("解释这个项目的入口", vec![])?;
+    Ok(run.session)
+}
+```
+
+- **宿主与线程。** 传入同版本、同构建配置（Debug 或 Release）的 Atum 可执行文件绝对路径。库在启动托管后台时使用它。所有接口都是阻塞调用，请在 UI 工作线程使用。FFI 桥负责保存和释放 Rust 句柄，并将拥有所有权的结果转成目标语言的数据。释放句柄后，后台会话继续运行。
+- **会话控制。** `list_sessions()` 枚举当前本机服务里的窗格 Agent 和本机托管会话。`snapshot()` 返回当前消息、提问、审批和能力。`send` 支持文本和本机附件。`answer` 使用问题 ID。`options`、`set`、`approve` 保留原生菜单和审批令牌。窗格中的 Agent 切换对话后，需重新获取句柄。`stop` 仅用于托管会话。
+- **订阅。** `subscribe()` 捕获初始快照。`next_event()` 等待下一次更新。`poll()` 执行一次本地查询，便于工作线程在两次调用之间响应取消。更新可能合并；收到 `Gap` 后用下一次 `Resynced` 提供的完整快照刷新界面。每次返回的 `Error` 包含可供程序判断的 `code` 和展示用的 `message`。例如，`draft_present` 表示原生输入框有草稿，`approval_required` 表示需要处理审批，`stale_binding` 表示需要重新获取会话句柄。
+- **历史。** `session.history(None, 50)` 读取最近 50 条。将 `next_cursor` 传入下一次调用可读更早的消息。每页按时间正序排列。Agent 退出后，可从 `client.history_sessions()` 获取本机已索引的原始会话，再调用 `client.history(...)`。源记录删除后返回 `history_unavailable`，游标失效时返回 `cursor_expired`。桌面和终端 Chat 向上滚动到顶部可加载更早记录，回到底部恢复实时视图。
+
+运行 `cargo run --example agent_chat -- /absolute/path/to/atum` 可列出会话。再传入工作目录、提示词和可选附件路径，会启动 Codex、发送消息并显示状态更新。示例退出后可用现有 CLI 继续操作会话。[完整示例](examples/agent_chat.rs)
+
 ## 智能体双栏会话
 
 在 Atum 窗格中运行 `codex`、`claude` 或 `agy`（Antigravity CLI）。左侧终端保留智能体的原生界面。右侧 Chat 显示这个会话的用户消息和智能体回复。退出智能体后，终端恢复原宽度。桌面和 `atum --terminal` 都支持双栏。
@@ -121,7 +150,7 @@ atum agent approve "$id" --request "$token" --choice "$value"
 
 **Codex 提问。** Codex 在计划模式（`/plan`）下可以调用 `request_user_input`。点击任意一侧的选项即可作答。也可以用上下方向键选择，再按 Enter 确认。要用键盘操作右侧 Chat，先按 F6。一组有多道题时，确认后会显示下一题。在左侧按左方向键可以返回上一题。要补充说明，在左侧选中选项，按 Tab 写备注，再按 Enter 提交。
 
-Chat 保留最近的对话。生成回复时，“终端实况”会显示可识别的当前回复。完整消息到达后会替换这段预览。窗格宽度不足 20 列，或内部高度不足 3 行时，终端使用整个窗格。
+Chat 首先显示最近的对话。本机有原始记录时，可向上翻阅历史。生成回复时，“终端实况”会显示可识别的当前回复。完整消息到达后会替换这段预览。窗格宽度不足 20 列，或内部高度不足 3 行时，终端使用整个窗格。
 
 Atum 通过前台进程识别智能体。Claude Code 会话使用该进程登记的会话 ID 来匹配本地对话记录。使用共享后台的 Codex 会话在 macOS 和 Linux 上通过窗格专属的临时 TUI 事件文件匹配。窗格关闭时会清理临时目录。在 macOS 和 Linux 上，Atum 可通过 agy 前台进程持有的会话锁识别当前对话。需要安装会话钩子时，运行 `atum integration install agy`、`atum integration install claude` 或 `atum integration install codex`，然后重启对应智能体。钩子向 Atum 提供当前窗格的会话信息。
 

@@ -2632,6 +2632,7 @@ async fn run_client_loop(
                             | shell.tick_copy_feedback(now)
                             | shell.tick_workspace_highlight(now)
                             | shell.tick_chat_thinking(now)
+                            | shell.poll_chat_history()
                             | shell.tick_endpoint_error(now);
                         let frame = outcome
                             .repaint

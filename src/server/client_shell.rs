@@ -175,54 +175,7 @@ pub(super) fn snapshot_with_completions(
                     app.state
                         .runtime_for_pane_in_workspace(&app.terminal_runtimes, ws, id)
                 })
-                .and_then(|runtime| {
-                    use crate::codex_transcript::{
-                        ChatMessage, ChatProvider, ChatRole, TurnPreview,
-                    };
-                    let (mut chat, preview) = runtime.codex_chat()?;
-                    let busy = matches!(
-                        pane.agent_status,
-                        crate::api::schema::AgentStatus::Working
-                            | crate::api::schema::AgentStatus::Blocked
-                    );
-                    chat.control = Some(app.chat_control_state(
-                        runtime,
-                        chat.provider,
-                        busy || chat.thinking || chat.question.is_some(),
-                    ));
-                    let blocked = pane.agent_status == crate::api::schema::AgentStatus::Blocked;
-                    // agy's transcript can end with a user message after cancellation.
-                    // Its live terminal also covers turns initiated from the left pane.
-                    let agy = chat.provider == ChatProvider::Antigravity;
-                    if agy {
-                        chat.thinking = pane.agent_status
-                            == crate::api::schema::AgentStatus::Working
-                            || (chat.thinking && preview == TurnPreview::Inactive);
-                    }
-                    let activity = if chat.question.is_some() {
-                        None
-                    } else if blocked && (agy || chat.thinking) {
-                        Some("等待终端确认…".to_owned())
-                    } else if chat.thinking && preview == TurnPreview::PlainReply {
-                        chat.messages
-                            .last()
-                            .filter(|last| {
-                                last.role == ChatRole::User && !last.text.trim().is_empty()
-                            })
-                            .and_then(|last| runtime.chat_live_reply(chat.provider, &last.text))
-                    } else {
-                        None
-                    };
-                    chat.thinking &= !blocked && chat.question.is_none();
-                    if let Some(text) = activity {
-                        chat.messages.push(ChatMessage {
-                            role: ChatRole::Activity,
-                            images: Vec::new(),
-                            text,
-                        });
-                    }
-                    Some(chat)
-                });
+                .and_then(|runtime| app.project_chat(runtime, pane.agent_status));
             protocol::ClientShellPane {
                 codex_chat,
                 pane_id,

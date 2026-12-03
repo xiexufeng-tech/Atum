@@ -26,8 +26,9 @@ pub(super) fn transcript_matches(path: &Path, id: &str) -> bool {
 }
 
 #[derive(Default)]
-struct Conversation {
-    messages: Vec<ChatMessage>,
+pub(super) struct Conversation {
+    pub(super) archive: Option<super::history::Capture>,
+    pub(super) messages: Vec<ChatMessage>,
     active: bool,
     record_number: u64,
     last_reply: Option<crate::api::schema::AgentCompletedReply>,
@@ -36,7 +37,7 @@ struct Conversation {
 }
 
 impl Conversation {
-    fn event(&mut self, record: &Value, directory: &Path, cwd: Option<&Path>) -> bool {
+    pub(super) fn event(&mut self, record: &Value, directory: &Path, cwd: Option<&Path>) -> bool {
         self.record_number += 1;
         let content = record["content"].as_str().unwrap_or_default();
         let (role, mut text) = match (record["source"].as_str(), record["type"].as_str()) {
@@ -149,7 +150,9 @@ impl Conversation {
             .markdown(&mut text, &mut media);
         }
         if !text.trim().is_empty() || !media.is_empty() {
-            rollout::limit_text(&mut text);
+            if self.archive.is_none() {
+                rollout::limit_text(&mut text);
+            }
             rollout::push_message(
                 &mut self.messages,
                 ChatMessage {
@@ -157,6 +160,7 @@ impl Conversation {
                     text,
                     images: media,
                 },
+                self.archive.as_mut(),
             );
         }
         true
@@ -335,6 +339,7 @@ pub(super) async fn follow(
     wake: Arc<Notify>,
     content_seq: Arc<std::sync::atomic::AtomicU64>,
 ) {
+    let mut indexed = super::history::Registration::default();
     let mut revision = 0;
     let mut reader = Reader {
         cwd: crate::platform::process_cwd(process.pid),
@@ -360,7 +365,7 @@ pub(super) async fn follow(
             return;
         };
         reader = next;
-        {
+        let source = {
             let Some(shared) = owner.upgrade() else {
                 return;
             };
@@ -407,11 +412,20 @@ pub(super) async fn follow(
             let current = content_seq.load(std::sync::atomic::Ordering::Acquire);
             let screen_changed = current != revision && !live.questions.is_empty();
             revision = current;
+            let registration = indexed.source(
+                &live.chat.binding,
+                source.id.as_deref().zip(reader.path.as_deref()),
+            );
             if changed || rebound || turn_changed || screen_changed {
+                state.revision += 1;
                 dirty.request_generic();
                 wake.notify_one();
             }
-        }
+            registration
+        };
+        indexed
+            .save(ChatProvider::Antigravity, source, reader.cwd.as_deref())
+            .await;
         tokio::time::sleep(Duration::from_millis(if pending { 25 } else { 200 })).await;
     }
 }

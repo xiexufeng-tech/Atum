@@ -3969,6 +3969,15 @@ impl PaneRuntime {
         self.codex_chat.submitted(binding);
     }
 
+    pub(crate) fn chat_history_id(&self, binding: &str) -> Option<String> {
+        self.codex_chat.history_session(binding).map(|(_, id)| id)
+    }
+
+    pub(crate) fn chat_revision(&self) -> u64 {
+        self.content_seq()
+            .saturating_add(self.codex_chat.revision())
+    }
+
     pub(crate) fn codex_chat_active(&self) -> bool {
         self.codex_chat.active()
     }

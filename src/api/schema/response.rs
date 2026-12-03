@@ -289,6 +289,18 @@ pub enum ResponseResult {
         projection_revision: u64,
     },
     Ok {},
+    ChatSnapshot {
+        chat: Option<crate::agent::Chat>,
+        session_id: Option<String>,
+        agent_status: super::AgentStatus,
+        revision: u64,
+    },
+    ChatHistoryList {
+        sessions: Vec<crate::agent_history::HistorySession>,
+    },
+    ChatHistoryPage {
+        page: crate::agent_history::HistoryPage,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

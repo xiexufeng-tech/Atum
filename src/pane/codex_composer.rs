@@ -58,6 +58,25 @@ impl PaneRuntime {
         attachment_editor_at_cursor(&core.terminal, provider).map(AttachmentEditor::Text)
     }
 
+    /// Called only after the empty-composer check has failed. Recognize actual
+    /// editor content separately from a menu or a frame that is still refreshing.
+    pub(crate) fn chat_has_draft(&self, provider: ChatProvider) -> bool {
+        if provider != ChatProvider::Antigravity {
+            return matches!(self.chat_attachment_editor(provider), Some(AttachmentEditor::Text(text)) if !text.is_empty());
+        }
+        let Ok(_guard) = self.content_write_lock.lock() else {
+            return false;
+        };
+        let Ok(mut core) = self.terminal.ghostty.core.lock() else {
+            return false;
+        };
+        let Some((terminal, render)) = composer_frame(&mut core) else {
+            return false;
+        };
+        agy_attachment_count(terminal, render).is_some_and(|n| n > 0)
+            || agy_draft(terminal, render).unwrap_or(false)
+    }
+
     pub(crate) fn chat_composer_empty(&self, provider: ChatProvider) -> bool {
         let Ok(_output) = self.content_write_lock.lock() else {
             return false;
@@ -157,6 +176,42 @@ fn agy_attachment_count(
         return summary.split_once(" media attached")?.0.parse().ok();
     }
     Some(0)
+}
+
+fn agy_draft(terminal: &crate::ghostty::Terminal, render: &RenderState) -> Option<bool> {
+    use super::codex_question::Row;
+    let cursor = render.cursor().ok()?.viewport?;
+    let y = terminal.scrollback_rows().ok()? + usize::from(cursor.y);
+    let width = usize::from(terminal.cols().ok()?);
+    let is_rule = |row: &Row| row.text.chars().eq(std::iter::repeat_n('─', width));
+    // A multi-line input keeps the same bounding rules and idle shortcut footer.
+    let mut has_text = false;
+    let mut found_prompt = false;
+    for index in (y.saturating_sub(12)..=y).rev() {
+        let row = Row::read(terminal, index)?;
+        if row.indent == Some(0) && row.text.starts_with('>') {
+            found_prompt = is_rule(&Row::read(terminal, index.checked_sub(1)?)?);
+            has_text |= !row.text.trim_start_matches('>').trim().is_empty();
+            break;
+        }
+        has_text |= !row.text.is_empty();
+    }
+    if !found_prompt {
+        return Some(false);
+    }
+    for index in y + 1..=y + 13 {
+        let row = Row::read(terminal, index)?;
+        if is_rule(&row) {
+            return Some(
+                has_text
+                    && Row::read(terminal, index + 1)?
+                        .text
+                        .starts_with("? for shortcuts"),
+            );
+        }
+        has_text |= !row.text.is_empty();
+    }
+    Some(false)
 }
 
 // Both CLIs resolve a pasted path asynchronously. Only submit when the live
@@ -400,6 +455,9 @@ mod tests {
             let frame = format!("\x1b[?2004h{above}\r\n{rule}\r\n{prompt}\r\n{rule}\r\n{footer}\x1b[{prompt_line};3H");
             let pane = PaneRuntime::test_with_screen_bytes(width as u16, 12, frame.as_bytes());
             assert_eq!(pane.chat_composer_empty(ChatProvider::Antigravity), expected == Some(0));
+            if prompt == "> local draft" || prompt.contains("new line") {
+                assert!(pane.chat_has_draft(ChatProvider::Antigravity));
+            }
             let observed = match pane.chat_attachment_editor(ChatProvider::Antigravity) {
                 Some(AttachmentEditor::MediaCount(n)) => Some(n),
                 _ => None,

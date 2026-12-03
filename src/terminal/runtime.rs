@@ -668,6 +668,10 @@ impl TerminalRuntime {
         self.0.chat_attachment_editor(provider)
     }
 
+    pub(crate) fn chat_has_draft(&self, provider: crate::codex_transcript::ChatProvider) -> bool {
+        self.0.chat_has_draft(provider)
+    }
+
     pub(crate) fn chat_composer_empty(
         &self,
         provider: crate::codex_transcript::ChatProvider,
@@ -687,6 +691,14 @@ impl TerminalRuntime {
 
     pub(crate) fn chat_submitted(&self, binding: &str) {
         self.0.chat_submitted(binding);
+    }
+
+    pub(crate) fn chat_history_id(&self, binding: &str) -> Option<String> {
+        self.0.chat_history_id(binding)
+    }
+
+    pub(crate) fn chat_revision(&self) -> u64 {
+        self.0.chat_revision()
     }
 
     pub(crate) fn codex_chat_active(&self) -> bool {

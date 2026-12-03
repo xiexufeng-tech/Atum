@@ -2,8 +2,9 @@
 mod antigravity;
 pub(crate) use antigravity::antigravity_presence_id;
 mod claude;
+pub(crate) mod history;
 mod images;
-pub(crate) use images::ChatImage;
+pub use images::ChatImage;
 mod jsonl;
 use jsonl::Jsonl;
 mod daemon;
@@ -11,7 +12,7 @@ mod files;
 mod resume;
 mod rollout;
 mod settings;
-pub(crate) use rollout::fit_previews;
+pub(crate) use rollout::{fit_previews, valid_uuid as valid_session_id};
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -23,8 +24,10 @@ use tokio::sync::Notify;
 use crate::detect::Agent;
 use crate::render_signal::RenderSignal;
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum ChatProvider {
+#[derive(
+    Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub enum ChatProvider {
     #[default]
     Codex,
     Claude,
@@ -32,6 +35,71 @@ pub(crate) enum ChatProvider {
 }
 
 impl ChatProvider {
+    /// Canonical provider name used in history records and API requests.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    /// Resolve a provider name returned by the history index.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "codex" => Some(Self::Codex),
+            "claude" => Some(Self::Claude),
+            "antigravity" => Some(Self::Antigravity),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn matches_source(self, path: &std::path::Path, id: &str) -> bool {
+        path.is_absolute()
+            && match self {
+                Self::Codex => rollout::rollout_id(path) == Some(id),
+                Self::Claude => claude::transcript_matches(path, id),
+                Self::Antigravity => antigravity::transcript_matches(path, id),
+            }
+    }
+
+    pub(crate) fn locate_history(self, original: &std::path::Path, id: &str) -> Option<PathBuf> {
+        if !self.matches_source(original, id) {
+            return None;
+        }
+        if original.is_file() {
+            return Some(original.to_owned());
+        }
+        match self {
+            Self::Codex => {
+                let sessions = original.ancestors().find(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n == "sessions" || n == "archived_sessions")
+                })?;
+                let home = sessions.parent()?;
+                let archived = home.join("archived_sessions").join(original.file_name()?);
+                if archived.is_file() {
+                    Some(archived)
+                } else {
+                    daemon::rollout_for_thread(home, id)
+                        .ok()
+                        .flatten()
+                        .filter(|p| p.is_file())
+                }
+            }
+            Self::Claude => {
+                let projects = original
+                    .ancestors()
+                    .find(|p| p.file_name().is_some_and(|n| n == "projects"))?;
+                claude::locate(projects.parent()?, id, None)
+            }
+            Self::Antigravity => ["transcript_full.jsonl", "transcript.jsonl"]
+                .iter()
+                .map(|name| original.with_file_name(name))
+                .find(|p| p.is_file()),
+        }
+    }
+
     pub(crate) fn from_binding(binding: &str) -> Self {
         if binding.starts_with("claude:") {
             Self::Claude
@@ -59,19 +127,19 @@ impl ChatProvider {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum ChatRole {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum ChatRole {
     User,
     Assistant,
     Activity,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ChatMessage {
-    pub(crate) role: ChatRole,
-    pub(crate) text: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) images: Vec<ChatImage>,
+    pub images: Vec<ChatImage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,12 +236,22 @@ impl SessionBinding {
 
 #[derive(Default)]
 struct QuestionPage {
+    // Claude initially renders a permission widget before accepting its digit shortcuts.
+    claude_input_ready_at: Option<Instant>,
     current: Option<String>,
     generation: u64,
     submitted: bool,
 }
 
 impl QuestionPage {
+    fn claude_keyboard_ready(&mut self, now: Instant) -> bool {
+        if self.claude_input_ready_at.is_some_and(|ready| now >= ready) {
+            self.claude_input_ready_at = None;
+            return true;
+        }
+        false
+    }
+
     fn present(&mut self, native_id: &str) -> String {
         if self.current.as_deref() != Some(native_id) {
             self.current = Some(native_id.to_owned());
@@ -260,6 +338,7 @@ impl Drop for Live {
 
 #[derive(Default)]
 struct State {
+    revision: u64,
     recording: Option<tempfile::TempDir>,
     binding: SessionBinding,
     live: Option<Live>,
@@ -372,6 +451,7 @@ impl Monitor {
                 work: work.abort_handle(),
             });
         }
+        state.revision += 1;
         dirty.request_generic();
         wake.notify_one();
     }
@@ -411,7 +491,10 @@ impl Monitor {
         {
             if live.preview == TurnPreview::Inactive {
                 live.submitted_at = Some(Instant::now());
-                live.chat.thinking = true;
+                if !live.chat.thinking {
+                    live.chat.thinking = true;
+                    state.revision += 1;
+                }
             }
         }
     }
@@ -426,6 +509,15 @@ impl Monitor {
         let live = state.live.as_ref()?;
         (live.chat.provider == provider && live.process == Process { pid, started })
             .then(|| live.chat.binding.clone())
+    }
+
+    pub(crate) fn history_session(&self, binding: &str) -> Option<(&'static str, String)> {
+        let state = self.0.lock().ok()?;
+        let live = state
+            .live
+            .as_ref()
+            .filter(|live| live.chat.binding == binding)?;
+        Some((live.chat.provider.key(), live.session_id.clone()?))
     }
 
     pub(crate) fn current_binding(&self) -> Option<String> {
@@ -472,8 +564,14 @@ impl Monitor {
             }
             identity.push_str(&format!(":{:x}", state.finish()));
         }
-        question.id = live.question_page.present(&identity);
-        Some(question)
+        let page = &mut live.question_page;
+        if live.chat.provider == ChatProvider::Claude && page.current.is_none() {
+            // Claude silently ignores keyboard choices just after AskUserQuestion opens.
+            // Measure from the first matched native frame, not the earlier transcript event.
+            page.claude_input_ready_at = Some(Instant::now() + Duration::from_secs(1));
+        }
+        question.id = page.present(&identity);
+        page.claude_input_ready_at.is_none().then_some(question)
     }
 
     pub(crate) fn set_question_submitted(&self, binding: &str, id: &str, submitted: bool) -> bool {
@@ -522,6 +620,10 @@ impl Monitor {
             live.codex_settings.permission.clone(),
             live.codex_settings.effort.clone(),
         )
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.0.lock().unwrap().revision
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -612,6 +714,7 @@ async fn follow(
     recording: Option<PathBuf>,
     content_seq: Arc<std::sync::atomic::AtomicU64>,
 ) {
+    let mut indexed = history::Registration::default();
     let mut projected_revision = 0;
     let mut log = daemon::ClientLog::new(explicit_resume(shell, process.pid));
     let mut observed_switches = 0;
@@ -666,7 +769,7 @@ async fn follow(
         };
         reader = next;
         log = next_log;
-        {
+        let source = {
             let Some(owner) = owner.upgrade() else {
                 break;
             };
@@ -718,11 +821,17 @@ async fn follow(
                     live.question_page.current = None;
                 }
             }
+            let registration = indexed.source(&live.chat.binding, reader.selected_source());
             if changed || switched || refresh_preview || turn_changed || settings_changed {
+                state.revision += 1;
                 dirty.request_generic();
                 wake.notify_one();
             }
-        }
+            registration
+        };
+        indexed
+            .save(ChatProvider::Codex, source, reader.cwd.as_deref())
+            .await;
         tokio::time::sleep(if pending {
             Duration::from_millis(25)
         } else {
@@ -834,6 +943,37 @@ mod tests {
             question_cursor: None,
             work: job.abort_handle(),
         }
+    }
+
+    #[tokio::test]
+    async fn claude_question_is_exposed_once_native_keyboard_accepts_input() {
+        let monitor = Monitor::default();
+        let mut live = test_live();
+        live.chat.provider = ChatProvider::Claude;
+        let question = ChatQuestion {
+            id: "tool:0".into(),
+            ..Default::default()
+        };
+        live.questions.push(question.clone());
+        monitor.0.lock().unwrap().live = Some(live);
+        assert!(monitor
+            .present_question("current", question.clone())
+            .is_none());
+        {
+            let mut state = monitor.0.lock().unwrap();
+            let page = &mut state.live.as_mut().unwrap().question_page;
+            let deadline = page.claude_input_ready_at.unwrap();
+            assert!(!page.claude_keyboard_ready(deadline - Duration::from_millis(1)));
+            assert!(page.claude_keyboard_ready(deadline));
+            assert!(!page.claude_keyboard_ready(deadline));
+        }
+        let projected = monitor
+            .present_question("current", question.clone())
+            .unwrap();
+        assert_eq!(
+            monitor.present_question("current", question).unwrap().id,
+            projected.id
+        );
     }
 
     #[tokio::test]

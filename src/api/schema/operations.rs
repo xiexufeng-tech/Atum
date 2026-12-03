@@ -184,6 +184,8 @@ mod tests {
             "agent.prompt",
             "agent.prompt_idle",
             "agent.prompt_files",
+            "chat.send",
+            "chat.answer",
             "agent.send_keys",
             "pane.split",
             "pane.swap",

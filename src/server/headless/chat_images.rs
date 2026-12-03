@@ -204,7 +204,7 @@ impl PendingChatImages {
 
 impl HeadlessServer {
     pub(super) fn start_chat_images(
-        &self,
+        &mut self,
         client_id: u64,
         request: &mut CodexChatSubmit,
     ) -> Result<PendingChatImages, String> {
@@ -212,13 +212,24 @@ impl HeadlessServer {
             return Err("附件请求无效。".into());
         }
         let runtime = self.chat_target(client_id, request)?;
-        self.check_chat_composer(request, runtime)?;
+        self.check_chat_composer(
+            &request.pane_id,
+            &request.binding,
+            &request.text,
+            true,
+            runtime,
+            false,
+        )
+        .map_err(|(_, text)| text)?;
         PendingChatImages::stage(
             client_id,
             ChatProvider::from_binding(&request.binding),
             &request.text,
             &std::mem::take(&mut request.images),
         )
+        .inspect(|_| {
+            self.chat_file_bindings.insert(request.binding.clone());
+        })
     }
 
     pub(super) fn poll_chat_images(
@@ -228,6 +239,8 @@ impl HeadlessServer {
         mut pending: PendingChatImages,
     ) {
         let result = self.chat_target(client_id, &request).and_then(|runtime| {
+            self.check_chat_interaction(&request.pane_id, runtime, false)
+                .map_err(|(_, text)| text)?;
             let Some(bytes) = pending.advance(
                 runtime,
                 ChatProvider::from_binding(&request.binding),
@@ -255,6 +268,7 @@ impl HeadlessServer {
                 });
             }
             result => {
+                self.chat_file_bindings.remove(&request.binding);
                 self.chat_receipt(client_id, request, result.err());
             }
         }

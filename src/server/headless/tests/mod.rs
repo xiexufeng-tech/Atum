@@ -71,17 +71,12 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
     );
 
     app.state.default_shell = crate::app::exiting_test_command().into();
-    let dir = std::env::temp_dir().join(format!(
-        "hh-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let _ = fs::create_dir_all(&dir);
+    let dir = tempfile::Builder::new()
+        .prefix("hh-")
+        .tempdir()
+        .unwrap()
+        .keep();
     let socket_path = dir.join("client.sock");
-    let _ = fs::remove_file(&socket_path);
     let listener = bind_local_listener(&socket_path).expect("bind test listener");
     let client_socket_identity =
         socket_file_identity(&socket_path).expect("test listener socket identity");
@@ -124,6 +119,7 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         server_config_diagnostic: None,
         server_config_diagnostic_without_keybindings: None,
         terminal_attach_owners: HashMap::new(),
+        chat_file_bindings: HashSet::new(),
         pending_alt_screen_reads: Vec::new(),
         deferred_alt_screen_reads: Vec::new(),
         next_activity_stamp: 1,
@@ -265,6 +261,92 @@ fn headless_pane_list(server: &mut HeadlessServer) -> Vec<api::schema::PaneInfo>
         panic!("expected pane list");
     };
     panes
+}
+
+#[tokio::test]
+async fn sdk_chat_reads_hidden_pane_and_rejects_stale_writes_without_focus() {
+    use api::schema::{ChatAnswerParams, ChatSendParams, ChatStopParams, Method, PaneTarget};
+    let mut server = test_headless_server();
+    server.managed_session = true;
+    let mut workspace = crate::workspace::Workspace::test_new("sdk");
+    workspace.test_add_tab(Some("hidden"));
+    workspace.switch_tab(0);
+    let hidden = workspace.tabs[1].root_pane;
+    let terminal = workspace.terminal_id(hidden).unwrap().clone();
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    let (runtime, mut input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+    server.app.terminal_runtimes.insert(terminal, runtime);
+    let pane_id = server.app.public_pane_id(0, hidden).unwrap();
+
+    let mut call = |method| -> serde_json::Value {
+        let (respond_to, response) = std::sync::mpsc::channel();
+        server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+            request: api::schema::Request {
+                id: "sdk".into(),
+                method,
+            },
+            respond_to,
+            response_write_complete: None,
+        });
+        serde_json::from_str(&response.recv().unwrap()).unwrap()
+    };
+    let result = call(Method::ChatSnapshot(PaneTarget {
+        pane_id: pane_id.clone(),
+    }));
+    assert_eq!(result["result"]["type"], "chat_snapshot");
+    assert!(result["result"]["chat"].is_null());
+    let stale = call(Method::ChatSend(ChatSendParams {
+        pane_id: pane_id.clone(),
+        binding: "previous".into(),
+        text: "never type this".into(),
+        paths: vec![],
+    }));
+    assert_eq!(stale["error"]["code"], "stale_binding");
+    let stale = call(Method::ChatAnswer(ChatAnswerParams {
+        pane_id: pane_id.clone(),
+        binding: "previous".into(),
+        question_id: "old".into(),
+        option: 0,
+        custom_text: None,
+    }));
+    assert_eq!(stale["error"]["code"], "stale_binding");
+    let stale = call(Method::ChatStop(ChatStopParams {
+        pane_id,
+        binding: "previous".into(),
+    }));
+    assert_eq!(stale["error"]["code"], "stale_binding");
+    assert!(!server.server_stop.is_requested());
+    assert!(input.try_recv().is_err());
+    assert_eq!(server.app.state.workspaces[0].active_tab, 0);
+}
+
+#[tokio::test]
+async fn sdk_send_errors_distinguish_invalid_input_busy_and_native_draft() {
+    let mut server = test_headless_server();
+    let workspace = crate::workspace::Workspace::test_new("sdk-send");
+    let pane = workspace.tabs[0].root_pane;
+    let terminal = workspace.terminal_id(pane).unwrap().clone();
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.ensure_test_terminals();
+    let pane_id = server.app.public_pane_id(0, pane).unwrap();
+    let (runtime, _) = crate::terminal::TerminalRuntime::test_with_channel(60, 10);
+    runtime.test_process_pty_bytes(
+        "\x1b[?2004h\x1b[1m›\x1b[0m existing draft\r\n\r\n  ? for shortcuts\x1b[1;3H".as_bytes(),
+    );
+    let code = |server: &HeadlessServer, text| {
+        server
+            .check_chat_composer(&pane_id, "binding", text, false, &runtime, true)
+            .unwrap_err()
+            .0
+    };
+    assert_eq!(code(&server, "\x1b"), "invalid_input");
+    server.app.state.terminals.get_mut(&terminal).unwrap().state =
+        crate::detect::AgentState::Working;
+    assert_eq!(code(&server, "hello"), "agent_busy");
+    server.app.state.terminals.get_mut(&terminal).unwrap().state = crate::detect::AgentState::Idle;
+    assert_eq!(code(&server, "hello"), "draft_present");
 }
 
 fn pane_updated_events(event_hub: &api::EventHub) -> usize {

@@ -8,16 +8,16 @@ use serde_json::{json, Value};
 use crate::api::schema::AgentControlKind;
 
 mod ops;
-mod runtime;
+pub(crate) mod runtime;
 
 #[derive(Debug)]
-pub(super) struct Error {
+pub(crate) struct Error {
     pub code: String,
     pub message: String,
 }
 
 impl Error {
-    fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
@@ -161,14 +161,14 @@ fn output_error(error: Error, exit: i32) -> io::Result<i32> {
     Ok(exit)
 }
 
-fn working_directory(input: &str) -> Result<PathBuf, Error> {
-    let path = Path::new(input)
+fn working_directory(input: &Path) -> Result<PathBuf, Error> {
+    let path = input
         .canonicalize()
-        .map_err(|err| Error::new("invalid_cwd", format!("{input}: {err}")))?;
+        .map_err(|err| Error::new("invalid_cwd", format!("{}: {err}", input.display())))?;
     if !path.is_dir() {
         return Err(Error::new(
             "invalid_cwd",
-            format!("Not a directory: {input}"),
+            format!("Not a directory: {}", input.display()),
         ));
     }
     Ok(path)
@@ -185,12 +185,7 @@ fn execute(name: &str, args: &ArgMatches) -> Result<Value, Error> {
         return Err(Error::new("stopped", "This agent session has stopped"));
     }
     if name == "stop" {
-        if !session.is_stopped() && session.running()? {
-            if let Ok(current) = ops::status(&session) {
-                session.cache_status(current)?;
-            }
-        }
-        session.stop()?;
+        stop(&mut session)?;
         return Ok(json!({"ok": true, "session_id": id, "state": "stopped"}));
     }
     let mut reply = match name {
@@ -204,11 +199,15 @@ fn execute(name: &str, args: &ArgMatches) -> Result<Value, Error> {
             .into_iter()
             .find_map(|(kind, value)| Some((kind, value?)))
             .expect("one setting required");
-            ops::set(&session, kind, value, std::time::Duration::ZERO)?
+            let state = ops::set(&session, kind, value, std::time::Duration::ZERO)?;
+            json!({
+                "model":state.model, "effort":state.effort, "permission_mode":state.permission,
+                "approval":state.approval,
+            })
         }
         "approve" => ops::approve(&session, arg("request").unwrap(), arg("choice").unwrap())?,
         "send" => {
-            let paths = attachment_paths(args)?;
+            let paths = validate_attachments(attachment_paths(args))?;
             let text = arg("text").unwrap_or_default();
             if paths.is_empty() {
                 validate_text(text)?;
@@ -224,11 +223,52 @@ fn execute(name: &str, args: &ArgMatches) -> Result<Value, Error> {
     Ok(reply)
 }
 
-fn attachment_paths(args: &ArgMatches) -> Result<Vec<PathBuf>, Error> {
-    let paths = args
-        .get_many::<String>("file")
+pub(crate) fn stop(session: &mut runtime::Session) -> Result<(), Error> {
+    if !session.is_stopped() && session.running()? {
+        cache_before_stop(session)?;
+    }
+    session.stop()
+}
+
+pub(crate) fn cache_before_stop(session: &mut runtime::Session) -> Result<(), Error> {
+    if let Ok(current) = ops::status(session) {
+        session.cache_status(current)?;
+    }
+    if let Some(pane) = session.pane_id() {
+        // Older daemons still support stop and the original cached CLI status.
+        let request = crate::api::schema::Request {
+            id: "managed:stop".into(),
+            method: crate::api::schema::Method::ChatSnapshot(crate::api::schema::PaneTarget {
+                pane_id: pane.into(),
+            }),
+        };
+        if let Ok(crate::api::schema::SuccessResponse {
+            result:
+                crate::api::schema::ResponseResult::ChatSnapshot {
+                    chat: Some(chat),
+                    session_id,
+                    ..
+                },
+            ..
+        }) = session.client().request(request)
+        {
+            session.cache_binding(&chat.binding, session_id.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
+fn attachment_paths(args: &ArgMatches) -> Vec<PathBuf> {
+    args.get_many::<String>("file")
         .into_iter()
         .flatten()
+        .map(PathBuf::from)
+        .collect()
+}
+
+pub(crate) fn validate_attachments(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, Error> {
+    let paths = paths
+        .into_iter()
         .map(std::path::absolute)
         .collect::<Result<Vec<_>, _>>()?;
     if paths.len() > crate::protocol::MAX_CHAT_ATTACHMENTS {
@@ -255,15 +295,49 @@ fn attachment_paths(args: &ArgMatches) -> Result<Vec<PathBuf>, Error> {
 
 fn run(args: &ArgMatches) -> Result<Value, Error> {
     let arg = |key| args.get_one::<String>(key).map(String::as_str);
-    let agent = arg("agent").expect("required agent");
-    let cwd = working_directory(arg("cwd").expect("default cwd"))?;
-    let prompt = arg("text");
-    let paths = attachment_paths(args)?;
+    let options = crate::agent::RunOptions {
+        provider: crate::agent::Provider::from_command(arg("agent").expect("required agent"))
+            .expect("supported agent"),
+        cwd: PathBuf::from(arg("cwd").expect("default cwd")),
+        prompt: arg("text").map(str::to_owned),
+        attachments: attachment_paths(args),
+        model: arg("model").map(str::to_owned),
+        effort: arg("effort").map(str::to_owned),
+        permission_mode: arg("permission-mode").map(str::to_owned),
+    };
+    let (mut session, startup) = launch(options, &std::env::current_exe()?)?;
+    let mut reply = json!({"ok":true, "session_id": session.id()});
+    if let Some(native) = startup.native_session_id {
+        reply["agent_session_id"] = json!(native);
+    }
+    if let Some(approval) = startup.approval {
+        reply["state"] = json!("blocked");
+        reply["approval"] = json!(approval);
+        reply["prompt_submitted"] = json!(false);
+    }
+    session.publish()?;
+    Ok(reply)
+}
+
+#[derive(Default)]
+pub(crate) struct Startup {
+    pub(crate) native_session_id: Option<String>,
+    pub(crate) approval: Option<crate::api::schema::AgentControlMenu>,
+}
+
+pub(crate) fn launch(
+    options: crate::agent::RunOptions,
+    executable: &Path,
+) -> Result<(runtime::Session, Startup), Error> {
+    let agent = options.provider.command();
+    let cwd = working_directory(&options.cwd)?;
+    let prompt = options.prompt.as_deref();
+    let paths = validate_attachments(options.attachments)?;
     if let Some(text) = prompt.filter(|_| paths.is_empty()) {
         validate_text(text)?;
     }
-    let model = arg("model");
-    let effort = arg("effort");
+    let model = options.model.as_deref();
+    let effort = options.effort.as_deref();
     if model.is_some_and(|value| value.trim().is_empty() || value.chars().any(char::is_control)) {
         return Err(Error::new(
             "invalid_model",
@@ -276,7 +350,9 @@ fn run(args: &ArgMatches) -> Result<Value, Error> {
             "Effort must be a nonempty level without control characters",
         ));
     }
-    if arg("permission-mode")
+    if options
+        .permission_mode
+        .as_deref()
         .is_some_and(|value| value.trim().is_empty() || value.chars().any(char::is_control))
     {
         return Err(Error::new(
@@ -284,8 +360,8 @@ fn run(args: &ArgMatches) -> Result<Value, Error> {
             "Permission mode must be a nonempty name without control characters",
         ));
     }
-    let mut session = runtime::Session::create(agent, &cwd)?;
-    let mut reply = json!({"ok": true, "session_id": session.id()});
+    let mut session = runtime::Session::create(agent, &cwd, executable)?;
+    let mut startup = Startup::default();
     let native_effort = effort.filter(|_| agent == "agy");
     let native_args = native_effort_args(model, native_effort);
     let started = ops::start(&mut session, agent, &cwd, native_args).and_then(|()| {
@@ -300,12 +376,9 @@ fn run(args: &ArgMatches) -> Result<Value, Error> {
                 set(AgentControlKind::Effort, effort)?;
             }
         }
-        if let Some(mode) = arg("permission-mode") {
-            let result = set(AgentControlKind::Permission, mode)?;
-            if !result["approval"].is_null() {
-                reply["state"] = json!("blocked");
-                reply["approval"] = result["approval"].clone();
-                reply["prompt_submitted"] = json!(false);
+        if let Some(mode) = options.permission_mode.as_deref() {
+            startup.approval = set(AgentControlKind::Permission, mode)?.approval;
+            if startup.approval.is_some() {
                 return Ok(());
             }
         }
@@ -325,12 +398,10 @@ fn run(args: &ArgMatches) -> Result<Value, Error> {
         return Err(err);
     }
     if let Ok(snapshot) = ops::status(&session) {
-        if let Some(native) = snapshot["agent_session_id"].as_str() {
-            reply["agent_session_id"] = json!(native);
-        }
+        startup.native_session_id = snapshot["agent_session_id"].as_str().map(str::to_owned);
+        session.cache_status(snapshot)?;
     }
-    session.publish()?;
-    Ok(reply)
+    Ok((session, startup))
 }
 
 fn native_effort_args(model: Option<&str>, effort: Option<&str>) -> Vec<String> {

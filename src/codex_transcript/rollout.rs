@@ -23,7 +23,7 @@ pub(super) fn rollout_id(path: &Path) -> Option<&str> {
     (prefix.ends_with('-') && valid_uuid(id)).then_some(id)
 }
 
-pub(super) fn valid_uuid(id: &str) -> bool {
+pub(crate) fn valid_uuid(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(index, ch)| match index {
             8 | 13 | 18 | 23 => ch == b'-',
@@ -36,7 +36,7 @@ pub(super) fn is_rollout(path: &Path) -> bool {
 }
 
 // None means the writer has not finished the header. Retry it on the next poll.
-fn user_rollout(path: &Path) -> Option<bool> {
+pub(super) fn user_rollout(path: &Path) -> Option<bool> {
     let expected = rollout_id(path)?;
     if !path.metadata().ok()?.is_file() {
         return Some(false);
@@ -52,16 +52,17 @@ fn user_rollout(path: &Path) -> Option<bool> {
     let Ok(record) = serde_json::from_slice::<Value>(&line) else {
         return Some(false);
     };
+    Some(user_header(&record, expected))
+}
+
+pub(super) fn user_header(record: &Value, expected: &str) -> bool {
     let meta = &record["payload"];
-    // A single TUI process also owns rollout files for its subagents and guardian.
-    Some(
-        record["type"] == "session_meta"
-            && meta["id"] == expected
-            && meta["source"].is_string()
-            && meta["thread_source"]
-                .as_str()
-                .is_none_or(|source| source == "user"),
-    )
+    record["type"] == "session_meta"
+        && meta["id"] == expected
+        && meta["source"].is_string()
+        && meta["thread_source"]
+            .as_str()
+            .is_none_or(|source| source == "user")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,11 +77,12 @@ enum Format {
 #[derive(Default)]
 pub(super) struct Reader {
     pub(super) settings: super::settings::Settings,
-    cwd: Option<PathBuf>,
+    pub(super) cwd: Option<PathBuf>,
     pub(super) candidates: Vec<PathBuf>,
     hint: Option<String>,
     headers_complete: bool,
-    selected: Option<(PathBuf, String)>,
+    pub(super) selected: Option<(PathBuf, String)>,
+    pub(super) archive: Option<super::history::Capture>,
     tail: super::Jsonl,
     last_format: Option<Format>,
     seen_formats: u8,
@@ -158,6 +160,12 @@ impl Reader {
         } else {
             super::TurnPreview::StatusOnly
         }
+    }
+
+    pub(super) fn selected_source(&self) -> Option<(&str, &Path)> {
+        self.selected
+            .as_ref()
+            .map(|(path, id)| (id.as_str(), path.as_path()))
     }
 
     pub(super) fn id(&self) -> Option<&str> {
@@ -276,7 +284,7 @@ impl Reader {
         true
     }
 
-    fn event(&mut self, id: &str, record: &Value) -> bool {
+    pub(super) fn event(&mut self, id: &str, record: &Value) -> bool {
         let payload = &record["payload"];
         if payload["thread_id"].as_str().is_some_and(|v| v != id) {
             return false;
@@ -390,7 +398,9 @@ impl Reader {
         if msg.text.trim().is_empty() && msg.images.is_empty() {
             return changed;
         }
-        limit_text(&mut msg.text);
+        if self.archive.is_none() {
+            limit_text(&mut msg.text);
+        }
         if msg.role == ChatRole::User {
             self.current_user_confirmed = true;
         }
@@ -428,7 +438,7 @@ impl Reader {
                 }
                 self.last_format = Some(format);
                 self.seen_formats |= 1 << format as u8;
-                if updated {
+                if updated && self.archive.is_none() {
                     trim_history(&mut self.messages);
                 }
                 return changed || updated;
@@ -437,7 +447,7 @@ impl Reader {
         self.last_format = Some(format);
         self.seen_formats = 1 << format as u8;
         self.last_image_call = call.filter(|s| s.len() <= 256).map(str::to_owned);
-        push_message(&mut self.messages, msg);
+        push_message(&mut self.messages, msg, self.archive.as_mut());
         true
     }
 }
@@ -450,7 +460,15 @@ pub(super) fn limit_text(text: &mut String) {
     }
 }
 
-pub(super) fn push_message(messages: &mut Vec<ChatMessage>, msg: ChatMessage) {
+pub(super) fn push_message(
+    messages: &mut Vec<ChatMessage>,
+    msg: ChatMessage,
+    archive: Option<&mut super::history::Capture>,
+) {
+    if let Some(archive) = archive {
+        archive.push(messages, msg);
+        return;
+    }
     messages.push(msg);
     trim_history(messages);
 }

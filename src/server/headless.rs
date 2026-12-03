@@ -94,9 +94,9 @@ mod surface_interest;
 const EXTERNAL_EVENT_DRAIN_LIMIT: usize = 64;
 
 pub use bootstrap::run_server;
-use lifecycle::wait_for_live_handoff_response_write;
 #[cfg(unix)]
 use lifecycle::wait_for_old_public_sockets_to_close;
+use lifecycle::wait_for_shutdown_response_write;
 
 use crate::protocol::MAX_GRAPHICS_FRAME_SIZE;
 
@@ -104,8 +104,6 @@ use crate::protocol::MAX_GRAPHICS_FRAME_SIZE;
 use crate::protocol::RenderEncoding;
 #[cfg(test)]
 use crate::server::client_transport::ClientWriter;
-#[cfg(test)]
-use std::fs;
 
 fn sound_notify_message(sound: crate::sound::Sound) -> &'static str {
     match sound {
@@ -235,6 +233,8 @@ pub struct HeadlessServer {
     server_config_diagnostic_without_keybindings: Option<String>,
     /// Writable direct attach owner per terminal id string.
     terminal_attach_owners: HashMap<String, u64>,
+    /// Keep concurrent senders from editing the composer during attachment staging.
+    chat_file_bindings: HashSet<String>,
     /// Deferred application-history reads currently driving alternate-screen viewports.
     pending_alt_screen_reads: Vec<crate::server::alt_screen_read::PendingAltScreenRead>,
     /// Reads waiting for an alternate-screen traversal of the same terminal to finish.
@@ -386,6 +386,7 @@ impl HeadlessServer {
             server_config_diagnostic,
             server_config_diagnostic_without_keybindings,
             terminal_attach_owners: HashMap::new(),
+            chat_file_bindings: HashSet::new(),
             pending_alt_screen_reads: Vec::new(),
             deferred_alt_screen_reads: Vec::new(),
             next_activity_stamp: 1,
@@ -1183,15 +1184,27 @@ impl HeadlessServer {
         if !self.shell_client_views_pane(client_id, ws, id) {
             return Err(inactive());
         }
-        let runtime = self
+        self.bound_chat_runtime(&request.pane_id, &request.binding)
+            .map_err(|_| inactive())
+    }
+
+    fn bound_chat_runtime(
+        &self,
+        pane: &str,
+        binding: &str,
+    ) -> Result<&crate::terminal::TerminalRuntime, (&'static str, &'static str)> {
+        if self.handoff_in_progress || self.shutting_down {
+            return Err(("server_unavailable", "daemon is restarting"));
+        }
+        let (ws, id) = self
             .app
+            .parse_pane_id(pane)
+            .ok_or(("pane_not_found", "pane was closed"))?;
+        self.app
             .state
             .runtime_for_pane_in_workspace(&self.app.terminal_runtimes, ws, id)
-            .ok_or_else(inactive)?;
-        if !runtime.codex_chat_binding_is_current(&request.binding) {
-            return Err(inactive());
-        }
-        Ok(runtime)
+            .filter(|runtime| runtime.codex_chat_binding_is_current(binding))
+            .ok_or(("stale_binding", "agent session changed or exited"))
     }
 
     fn submit_codex_chat(
@@ -1203,7 +1216,15 @@ impl HeadlessServer {
         if let Some(answer) = &request.answer {
             return runtime.answer_codex_question(&request.binding, answer);
         }
-        self.check_chat_composer(request, runtime)?;
+        self.check_chat_composer(
+            &request.pane_id,
+            &request.binding,
+            &request.text,
+            !request.images.is_empty(),
+            runtime,
+            false,
+        )
+        .map_err(|(_, text)| text)?;
         let bytes = app::codex_chat_submission(runtime, &request.text);
         self.send_chat_input(runtime, &request.binding, bytes.into())
     }
@@ -1223,36 +1244,77 @@ impl HeadlessServer {
         Ok(())
     }
 
+    fn check_chat_interaction(
+        &self,
+        pane: &str,
+        runtime: &crate::terminal::TerminalRuntime,
+        require_idle: bool,
+    ) -> Result<(), (&'static str, String)> {
+        let terminal = self
+            .app
+            .parse_pane_id(pane)
+            .and_then(|(ws, id)| self.app.state.workspaces[ws].terminal_id(id))
+            .and_then(|id| self.app.state.terminals.get(id));
+        if runtime.has_native_approval() {
+            return Err(("approval_required", "请先处理当前原生审批。".into()));
+        }
+        let chat = runtime.codex_chat();
+        if chat
+            .as_ref()
+            .is_some_and(|(chat, _)| chat.question.is_some())
+        {
+            return Err(("question_pending", "请先回答当前问题。".into()));
+        }
+        if terminal.is_some_and(|terminal| self.app.control_pending(terminal.id.as_str())) {
+            return Err(("control_busy", "请先完成原生菜单操作。".into()));
+        }
+        if terminal.is_some_and(|terminal| terminal.state == crate::detect::AgentState::Blocked) {
+            return Err(("agent_blocked", "请先在左侧终端完成当前交互。".into()));
+        }
+        if require_idle
+            && (terminal
+                .is_some_and(|terminal| terminal.state == crate::detect::AgentState::Working)
+                || chat.is_some_and(|(chat, preview)| {
+                    chat.thinking
+                        && (chat.provider != crate::codex_transcript::ChatProvider::Antigravity
+                            || preview == crate::codex_transcript::TurnPreview::Inactive)
+                }))
+        {
+            return Err(("agent_busy", "请等待当前回复完成后再发送。".into()));
+        }
+        Ok(())
+    }
+
     fn check_chat_composer(
         &self,
-        request: &protocol::CodexChatSubmit,
+        pane: &str,
+        binding: &str,
+        text: &str,
+        has_files: bool,
         runtime: &crate::terminal::TerminalRuntime,
-    ) -> Result<(), String> {
-        if (request.text.trim().is_empty() && request.images.is_empty())
-            || request.text.len() > protocol::MAX_CHAT_INPUT
-            || request
-                .text
+        require_idle: bool,
+    ) -> Result<(), (&'static str, String)> {
+        if (text.trim().is_empty() && !has_files)
+            || text.len() > protocol::MAX_CHAT_INPUT
+            || text
                 .chars()
                 .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
         {
-            return Err("消息为空、超过 64 KiB 或包含终端控制字符。".into());
+            return Err((
+                "invalid_input",
+                "消息为空、超过 64 KiB 或包含终端控制字符。".into(),
+            ));
         }
-        let blocked = self
-            .app
-            .parse_pane_id(&request.pane_id)
-            .and_then(|(ws, id)| self.app.state.workspaces[ws].terminal_id(id))
-            .and_then(|id| self.app.state.terminals.get(id))
-            .is_some_and(|terminal| {
-                terminal.state == crate::detect::AgentState::Blocked
-                    || self.app.control_pending(terminal.id.as_str())
-            });
-        if blocked
-            || runtime.has_native_approval()
-            || !runtime.chat_composer_empty(crate::codex_transcript::ChatProvider::from_binding(
-                &request.binding,
-            ))
-        {
-            return Err("请先在左侧终端完成当前交互或清空草稿，再发送消息。".into());
+        if self.chat_file_bindings.contains(binding) {
+            return Err(("agent_busy", "正在提交本会话的附件。".into()));
+        }
+        self.check_chat_interaction(pane, runtime, require_idle)?;
+        let provider = crate::codex_transcript::ChatProvider::from_binding(binding);
+        if !runtime.chat_composer_empty(provider) {
+            if runtime.chat_has_draft(provider) {
+                return Err(("draft_present", "请先处理原生输入框中的草稿。".into()));
+            }
+            return Err(("composer_unavailable", "原生输入框尚未就绪。".into()));
         }
         Ok(())
     }
@@ -3077,7 +3139,7 @@ impl HeadlessServer {
             .unwrap_or_else(|_| "{}".to_string());
             let _ = msg.respond_to.send(response);
             if handoff_succeeded {
-                wait_for_live_handoff_response_write(msg.response_write_complete);
+                wait_for_shutdown_response_write(msg.response_write_complete);
                 self.finish_live_handoff_shutdown();
             }
             return true;
@@ -3117,6 +3179,64 @@ impl HeadlessServer {
         if self.host_shutdown_requested() {
             Self::reject_api_request_for_shutdown(msg);
             return changed;
+        }
+
+        // These requests address a pane directly. Polling a hidden pane does
+        // not require projecting foreground client state or visiting other panes.
+        if let api::schema::Method::ChatSnapshot(target) = msg.request.method {
+            let response = self
+                .app
+                .handle_chat_snapshot(msg.request.id, &target.pane_id);
+            let _ = msg.respond_to.send(response);
+            return changed;
+        }
+        if let api::schema::Method::ChatStop(params) = msg.request.method {
+            let result = if !self.managed_session {
+                Err((
+                    "not_managed",
+                    "only a dedicated managed daemon can be stopped".into(),
+                ))
+            } else {
+                self.bound_chat_runtime(&params.pane_id, &params.binding)
+                    .map(|_| ())
+                    .map_err(|(code, message)| (code, message.into()))
+            };
+            let stopping = result.is_ok();
+            let _ = msg
+                .respond_to
+                .send(managed_files::chat_response(msg.request.id, result));
+            if stopping {
+                self.server_stop.request(ShutdownReason::ApiStop {
+                    caller: Some("chat.stop".into()),
+                });
+                wait_for_shutdown_response_write(msg.response_write_complete);
+            }
+            return false;
+        }
+        if let api::schema::Method::ChatSend(params) = msg.request.method {
+            self.start_chat_send(msg.request.id, params, msg.respond_to);
+            return true;
+        }
+        if let api::schema::Method::ChatAnswer(params) = msg.request.method {
+            let result = self
+                .bound_chat_runtime(&params.pane_id, &params.binding)
+                .map_err(|(code, text)| (code, text.to_owned()))
+                .and_then(|runtime| {
+                    runtime
+                        .answer_codex_question(
+                            &params.binding,
+                            &protocol::CodexChatAnswer {
+                                question_id: params.question_id,
+                                option: params.option,
+                                custom_text: params.custom_text,
+                            },
+                        )
+                        .map_err(|err| ("question_unavailable", err))
+                });
+            let _ = msg
+                .respond_to
+                .send(managed_files::chat_response(msg.request.id, result));
+            return true;
         }
 
         // Capture toast and effective pane states before the API call so we can

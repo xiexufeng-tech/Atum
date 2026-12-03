@@ -8,7 +8,7 @@ use super::{
 use crate::render_signal::RenderSignal;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -192,7 +192,7 @@ impl Reader {
 
 // Project names are sanitized and long paths can be hashed. For a resumed
 // session lookup an exact UUID, including when the launch directory differs.
-fn locate(root: &Path, id: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn locate(root: &Path, id: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let projects = root.join("projects");
     let file = format!("{id}.jsonl");
     if let Some(cwd) = cwd.and_then(Path::to_str) {
@@ -215,8 +215,9 @@ fn locate(root: &Path, id: &str, cwd: Option<&Path>) -> Option<PathBuf> {
 }
 
 #[derive(Default)]
-struct Conversation {
-    messages: Vec<ChatMessage>,
+pub(super) struct Conversation {
+    pub(super) archive: Option<super::history::Capture>,
+    pub(super) messages: Vec<ChatMessage>,
     questions: Vec<ChatQuestion>,
     question_call: Option<String>,
     active: bool,
@@ -227,6 +228,7 @@ struct Conversation {
     candidate: Option<crate::api::schema::AgentCompletedReply>,
     // A rewind can append a second branch in the same transcript.
     ancestry: VecDeque<(String, usize)>,
+    ancestry_ids: HashSet<String>,
 }
 
 impl Conversation {
@@ -245,7 +247,7 @@ impl Conversation {
         self.event_at(id, record, None)
     }
 
-    fn event_at(&mut self, id: &str, record: &Value, cwd: Option<&Path>) -> bool {
+    pub(super) fn event_at(&mut self, id: &str, record: &Value, cwd: Option<&Path>) -> bool {
         let paths = ImagePaths {
             cwd,
             codex_thread: None,
@@ -262,7 +264,7 @@ impl Conversation {
         else {
             return false;
         };
-        if self.ancestry.iter().any(|(seen, _)| seen == uuid) {
+        if self.ancestry_ids.contains(uuid) {
             return false;
         }
         let mut changed = false;
@@ -283,7 +285,9 @@ impl Conversation {
                         self.last_reply = None;
                     }
                     self.message_count = upto;
-                    self.ancestry.truncate(index + 1);
+                    for (id, _) in self.ancestry.drain(index + 1..) {
+                        self.ancestry_ids.remove(&id);
+                    }
                     self.questions.clear();
                     self.question_call = None;
                     changed = true;
@@ -443,10 +447,13 @@ impl Conversation {
             }
             _ => {}
         }
+        self.ancestry_ids.insert(uuid.to_owned());
         self.ancestry
             .push_back((uuid.to_owned(), self.message_count));
-        if self.ancestry.len() > 512 {
-            self.ancestry.pop_front();
+        if self.archive.is_none() && self.ancestry.len() > 512 {
+            if let Some((id, _)) = self.ancestry.pop_front() {
+                self.ancestry_ids.remove(&id);
+            }
         }
         changed
     }
@@ -459,8 +466,14 @@ impl Conversation {
     }
 
     fn push(&mut self, role: ChatRole, mut text: String, images: Vec<ChatImage>) {
-        rollout::limit_text(&mut text);
-        rollout::push_message(&mut self.messages, ChatMessage { role, text, images });
+        if self.archive.is_none() {
+            rollout::limit_text(&mut text);
+        }
+        rollout::push_message(
+            &mut self.messages,
+            ChatMessage { role, text, images },
+            self.archive.as_mut(),
+        );
         self.message_count += 1;
     }
 }
@@ -592,6 +605,7 @@ pub(super) async fn follow(
         cwd: crate::platform::process_cwd(process.pid),
         ..Reader::default()
     };
+    let mut indexed = super::history::Registration::default();
     let mut revision = 0;
     loop {
         let Some(shared) = owner.upgrade() else {
@@ -615,7 +629,7 @@ pub(super) async fn follow(
             return;
         };
         reader = next;
-        {
+        let source = {
             let Some(shared) = owner.upgrade() else {
                 return;
             };
@@ -651,6 +665,7 @@ pub(super) async fn follow(
                 if live.questions != conversation.questions {
                     live.questions.clone_from(&conversation.questions);
                     live.question_page.current = None;
+                    live.question_page.claude_input_ready_at = None;
                 }
             }
             live.question_cursor = if !live.questions.is_empty() && reader.tail.complete() {
@@ -661,11 +676,18 @@ pub(super) async fn follow(
             let current = content_seq.load(Ordering::Acquire);
             let screen_changed = revision != current;
             revision = current;
-            if changed || screen_changed || turn_changed {
+            let registration = indexed.source(&live.chat.binding, id.zip(reader.path.as_deref()));
+            let keyboard_ready = live.question_page.claude_keyboard_ready(Instant::now());
+            if changed || screen_changed || turn_changed || keyboard_ready {
+                state.revision += 1;
                 dirty.request_generic();
                 wake.notify_one();
             }
-        }
+            registration
+        };
+        indexed
+            .save(ChatProvider::Claude, source, reader.cwd.as_deref())
+            .await;
         tokio::time::sleep(Duration::from_millis(if pending { 25 } else { 200 })).await;
     }
 }

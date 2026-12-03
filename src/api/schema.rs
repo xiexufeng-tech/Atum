@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 mod agent_control;
 pub mod agents;
+mod chat;
 pub mod commands;
 pub mod common;
 pub mod events;
@@ -18,6 +19,7 @@ pub mod worktrees;
 
 pub use agent_control::*;
 pub use agents::*;
+pub use chat::*;
 pub use commands::*;
 pub use common::*;
 pub use events::*;
@@ -154,6 +156,12 @@ operations::define_operations! {
     PluginPaneOpen(PluginPaneOpenParams) => "plugin.pane.open", true, false;
     PluginPaneFocus(PluginPaneFocusParams) => "plugin.pane.focus", true, false;
     PluginPaneClose(PluginPaneCloseParams) => "plugin.pane.close", true, false;
+    ChatSnapshot(PaneTarget) => "chat.snapshot", false, false;
+    ChatSend(ChatSendParams) => "chat.send", true, false;
+    ChatStop(ChatStopParams) => "chat.stop", false, false;
+    ChatAnswer(ChatAnswerParams) => "chat.answer", true, false;
+    ChatHistoryRead(ChatHistoryReadParams) => "chat.history.read", false, false;
+    ChatHistoryList(EmptyParams) => "chat.history.list", false, false;
 }
 
 #[cfg(test)]

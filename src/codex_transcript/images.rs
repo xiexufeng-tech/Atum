@@ -11,11 +11,11 @@ const MAX_INPUT: usize = crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD;
 const MAX_PNG: usize = 64 * 1024;
 pub(super) const MAX_IMAGES: usize = 16;
 
-#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ChatImage {
-    pub(crate) png_base64: String,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChatImage {
+    pub png_base64: String,
+    pub width: u32,
+    pub height: u32,
 }
 
 impl ChatImage {

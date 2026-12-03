@@ -1,0 +1,64 @@
+//! Local, blocking Rust API for embedding Atum agent sessions. See [`agent`].
+
+pub mod agent;
+mod agent_history;
+mod agent_resume;
+mod agent_view_eval;
+mod api;
+mod app;
+mod build_info;
+mod checksum;
+mod cli;
+mod client;
+mod codex_transcript;
+mod config;
+mod copy_mode;
+mod detect;
+mod entry;
+mod events;
+use ghostty_vt as ghostty;
+mod handoff_runtime;
+mod input;
+mod integration;
+mod ipc;
+mod kitty_graphics;
+mod layout;
+mod logging;
+mod metadata_tokens;
+mod noninteractive_process;
+mod pane;
+use ghostty_vt::pane_graphics_files;
+mod persist;
+mod platform;
+mod plugin_command;
+mod plugin_installations;
+mod plugin_paths;
+mod popup_size;
+mod product_announcements;
+mod protocol;
+mod pty;
+mod raw_input;
+mod release_notes;
+mod remote;
+mod render_prof;
+mod render_signal;
+mod selection;
+mod server;
+mod session;
+mod sound;
+mod terminal;
+mod terminal_effects;
+mod terminal_modes;
+mod terminal_notify;
+mod terminal_theme;
+mod thread_spawn;
+mod ui;
+mod update;
+mod workspace;
+mod worktree;
+
+#[doc(hidden)]
+pub use entry::run_cli;
+
+pub(crate) const ATUM_ENV_VAR: &str = "ATUM_ENV";
+pub(crate) const ATUM_ENV_VALUE: &str = "1";

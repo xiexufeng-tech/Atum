@@ -513,7 +513,7 @@ pub(super) fn set(
     kind: AgentControlKind,
     value: &str,
     wait: Duration,
-) -> Result<Value, Error> {
+) -> Result<AgentControlState, Error> {
     use crate::api::schema::AgentControlSetParams;
     let options = when_control_ready(wait, || menu(session, kind))?;
     let option = options
@@ -533,13 +533,9 @@ pub(super) fn set(
         value: option.value.clone(),
         token: options.token,
     };
-    let state = when_control_ready(wait, || {
+    when_control_ready(wait, || {
         control(session, Method::AgentControlSet(params.clone()))
-    })?;
-    Ok(json!({
-        "model": state.model, "effort": state.effort, "permission_mode": state.permission,
-        "approval": state.approval,
-    }))
+    })
 }
 
 pub(super) fn approve(session: &Session, request: &str, choice: &str) -> Result<Value, Error> {
