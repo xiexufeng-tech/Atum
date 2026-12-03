@@ -10,8 +10,22 @@ mod wire;
 pub use wire::*;
 
 pub(crate) const CODEX_CHAT_SUBMIT: &str = "chat.codex.submit.v1";
+pub(crate) const CHAT_IMAGE_SUBMIT: &str = "chat.images.submit.v1";
+pub(crate) const MAX_CHAT_IMAGES: usize = 4;
+
+pub(crate) fn next_chat_request_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) const CODEX_CHAT_RESULT: &str = "chat.codex.result.v1";
 pub(crate) const MAX_CHAT_INPUT: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ChatImageUpload {
+    pub data_base64: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexChatAnswer {
@@ -26,6 +40,10 @@ pub(crate) struct CodexChatSubmit {
     pub pane_id: String,
     pub binding: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ChatImageUpload>,
+    #[serde(default)]
+    pub request_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<CodexChatAnswer>,
 }
@@ -33,20 +51,15 @@ pub(crate) struct CodexChatSubmit {
 impl CodexChatSubmit {
     pub(crate) fn to_message(&self) -> ClientMessage {
         ClientMessage::EndpointControl {
-            kind: CODEX_CHAT_SUBMIT.into(),
+            kind: if self.images.is_empty() {
+                CODEX_CHAT_SUBMIT
+            } else {
+                CHAT_IMAGE_SUBMIT
+            }
+            .into(),
             data: serde_json::to_string(self).expect("serialize Codex chat input"),
         }
     }
-}
-
-pub(crate) fn codex_chat_submit(pane_id: String, binding: String, text: String) -> ClientMessage {
-    CodexChatSubmit {
-        pane_id,
-        binding,
-        text,
-        answer: None,
-    }
-    .to_message()
 }
 
 pub(crate) fn codex_chat_answer(
@@ -58,6 +71,8 @@ pub(crate) fn codex_chat_answer(
         pane_id,
         binding,
         text: String::new(),
+        images: Vec::new(),
+        request_id: 0,
         answer: Some(answer),
     }
     .to_message()

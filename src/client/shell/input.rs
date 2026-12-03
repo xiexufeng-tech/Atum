@@ -296,6 +296,11 @@ impl ClientShellState {
                         self.reconcile_input_source();
                         continue;
                     }
+                    if self.drop_chat_image(&text) || (text.is_empty() && self.paste_chat_image()) {
+                        outcome.repaint = true;
+                        self.reconcile_input_source();
+                        continue;
+                    }
                     if self.prepare_committed_text(&text, &mut outcome) {
                         self.reconcile_input_source();
                         continue;
@@ -602,8 +607,13 @@ impl ClientShellState {
         if !is_modal_paste_shortcut(key) || !self.modal_paste_target_active() {
             return false;
         }
+        if self.paste_chat_image() {
+            outcome.repaint = true;
+            return true;
+        }
         if let Some(text) = read_clipboard_text() {
-            let inserted = self.insert_chat_text(&text)
+            let inserted = self.drop_chat_image(&text)
+                || self.insert_chat_text(&text)
                 || self.insert_copy_search_text(&text)
                 || self.insert_overlay_text(&text);
             outcome.repaint |= inserted;

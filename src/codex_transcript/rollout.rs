@@ -4,9 +4,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::images::{remove_marker, ImagePaths};
 use super::{ChatMessage, ChatQuestion, ChatRole};
 
-pub(super) const MAX_LINE: usize = 4 * 1024 * 1024;
+// One 16 MiB image expands to about 22 MiB in a JSONL record.
+pub(super) const MAX_LINE: usize = 32 * 1024 * 1024;
+const MAX_HEADER: usize = 4 * 1024 * 1024;
 const MAX_MESSAGES: usize = 96;
 const MAX_TEXT: usize = 48 * 1024;
 
@@ -40,11 +43,11 @@ fn user_rollout(path: &Path) -> Option<bool> {
     }
     let file = File::open(path).ok()?;
     let mut line = Vec::new();
-    BufReader::new(file.take(MAX_LINE as u64))
+    BufReader::new(file.take(MAX_HEADER as u64))
         .read_until(b'\n', &mut line)
         .ok()?;
     if !line.ends_with(b"\n") {
-        return (line.len() == MAX_LINE).then_some(false);
+        return (line.len() == MAX_HEADER).then_some(false);
     }
     let Ok(record) = serde_json::from_slice::<Value>(&line) else {
         return Some(false);
@@ -61,14 +64,26 @@ fn user_rollout(path: &Path) -> Option<bool> {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Completed,
+    Legacy,
+    ResponseImages,
+    Tool,
+    Generated,
+}
+
 #[derive(Default)]
 pub(super) struct Reader {
+    cwd: Option<PathBuf>,
     pub(super) candidates: Vec<PathBuf>,
     hint: Option<String>,
     headers_complete: bool,
     selected: Option<(PathBuf, String)>,
     tail: super::Jsonl,
-    last_format: Option<bool>,
+    last_format: Option<Format>,
+    seen_formats: u8,
+    last_image_call: Option<String>,
     turn_active: bool,
     current_user_confirmed: bool,
     plain_turn: bool,
@@ -78,6 +93,13 @@ pub(super) struct Reader {
 }
 
 impl Reader {
+    pub(super) fn new(cwd: Option<PathBuf>) -> Self {
+        Self {
+            cwd,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn select(&mut self, mut paths: Vec<PathBuf>, hint: Option<&str>) -> bool {
         paths.sort_unstable();
         paths.dedup();
@@ -112,6 +134,7 @@ impl Reader {
     fn reset(&mut self) {
         self.tail = super::Jsonl::default();
         self.last_format = None;
+        self.last_image_call = None;
         self.messages.clear();
         self.clear_questions();
         self.turn_active = false;
@@ -250,7 +273,7 @@ impl Reader {
         if payload["thread_id"].as_str().is_some_and(|v| v != id) {
             return false;
         }
-        let question_changed = self.question_event(record);
+        let mut changed = self.question_event(record);
         // Once a tool or reasoning item enters this turn, its terminal output
         // must never be mistaken for a plain assistant reply.
         if self.turn_active && self.plain_turn {
@@ -270,56 +293,106 @@ impl Reader {
             };
             if non_chat_item {
                 self.plain_turn = false;
-                return true;
+                changed = true;
             }
         }
-        if record["type"] != "event_msg" {
-            return question_changed;
-        }
-        match payload["type"].as_str() {
-            Some("task_started" | "turn_started") => {
-                self.current_user_confirmed = false;
-                self.plain_turn = true;
-                return !std::mem::replace(&mut self.turn_active, true) || question_changed;
+        if record["type"] == "event_msg" {
+            match payload["type"].as_str() {
+                Some("task_started" | "turn_started") => {
+                    self.current_user_confirmed = false;
+                    self.last_format = None;
+                    self.last_image_call = None;
+                    self.plain_turn = true;
+                    return !std::mem::replace(&mut self.turn_active, true) || changed;
+                }
+                Some("task_complete" | "turn_complete" | "turn_aborted") => {
+                    return std::mem::take(&mut self.turn_active) || changed;
+                }
+                _ => {}
             }
-            Some("task_complete" | "turn_complete" | "turn_aborted") => {
-                return std::mem::take(&mut self.turn_active) || question_changed;
+            if payload["type"] == "thread_rolled_back" {
+                self.turn_active = false;
+                let count = payload["num_turns"].as_u64().unwrap_or(0);
+                for _ in 0..count {
+                    let Some(index) = self.messages.iter().rposition(|m| m.role == ChatRole::User)
+                    else {
+                        self.messages.clear();
+                        break;
+                    };
+                    self.messages.truncate(index);
+                }
+                self.last_format = None;
+                return count != 0 || changed;
             }
-            _ => {}
         }
-        if payload["type"] == "thread_rolled_back" {
-            self.turn_active = false;
-            let count = payload["num_turns"].as_u64().unwrap_or(0);
-            for _ in 0..count {
-                let Some(index) = self.messages.iter().rposition(|m| m.role == ChatRole::User)
-                else {
-                    self.messages.clear();
-                    break;
-                };
-                self.messages.truncate(index);
-            }
-            self.last_format = None;
-            return count != 0 || question_changed;
-        }
-        let Some((role, mut text, modern)) = visible_message(payload) else {
-            return question_changed;
+        let paths = ImagePaths {
+            cwd: self.cwd.as_deref(),
+            // Use the bound rollout's storage root. A pane can override CODEX_HOME
+            // without changing the long-lived Atum server environment.
+            codex_thread: self.selected.as_ref().and_then(|(path, id)| {
+                let directory = path.ancestors().skip(1).take(4).find(|p| {
+                    p.file_name()
+                        .is_some_and(|name| name == "sessions" || name == "archived_sessions")
+                })?;
+                Some((directory.parent()?, id.as_str()))
+            }),
         };
-        if text.trim().is_empty() {
-            return false;
+        let Some((mut msg, format, call)) = visible_message(record, &paths) else {
+            return changed;
+        };
+        if msg.role == ChatRole::Assistant {
+            paths.markdown(&mut msg.text, &mut msg.images);
         }
-        limit_text(&mut text);
-        if role == ChatRole::User {
+        if msg.text.trim().is_empty() && msg.images.is_empty() {
+            return changed;
+        }
+        limit_text(&mut msg.text);
+        if msg.role == ChatRole::User {
             self.current_user_confirmed = true;
         }
-        let msg = ChatMessage { role, text };
-        // Some CLI versions emit both a completed item and its legacy event.
-        if self.last_format.is_some_and(|format| format != modern)
-            && self.messages.last() == Some(&msg)
-        {
-            self.last_format = None;
-            return false;
+        // A single message can appear as an event, a completed item and a
+        // model-facing response item. The latter may contain the only usable image.
+        if let (Some(previous), Some(last)) = (self.last_format, self.messages.last_mut()) {
+            let user_or_reply = matches!(
+                format,
+                Format::Completed | Format::Legacy | Format::ResponseImages
+            ) && matches!(
+                previous,
+                Format::Completed | Format::Legacy | Format::ResponseImages
+            ) && self.seen_formats & (1 << format as u8) == 0
+                && (msg.text == last.text || msg.text.is_empty() || last.text.is_empty());
+            let same_output = call.is_some()
+                && call == self.last_image_call.as_deref()
+                && matches!(format, Format::Generated | Format::Tool)
+                && matches!(previous, Format::Generated | Format::Tool);
+            if last.role == msg.role && (user_or_reply || same_output) {
+                let mut updated = false;
+                if last.text.is_empty() && !msg.text.is_empty() {
+                    last.text = msg.text;
+                    updated = true;
+                }
+                for (index, image) in msg.images.into_iter().enumerate() {
+                    if let Some(old) = last.images.get_mut(index) {
+                        if old.png_base64.is_empty() && !image.png_base64.is_empty() {
+                            *old = image;
+                            updated = true;
+                        }
+                    } else {
+                        last.images.push(image);
+                        updated = true;
+                    }
+                }
+                self.last_format = Some(format);
+                self.seen_formats |= 1 << format as u8;
+                if updated {
+                    trim_history(&mut self.messages);
+                }
+                return changed || updated;
+            }
         }
-        self.last_format = Some(modern);
+        self.last_format = Some(format);
+        self.seen_formats = 1 << format as u8;
+        self.last_image_call = call.filter(|s| s.len() <= 256).map(str::to_owned);
         push_message(&mut self.messages, msg);
         true
     }
@@ -335,6 +408,10 @@ pub(super) fn limit_text(text: &mut String) {
 
 pub(super) fn push_message(messages: &mut Vec<ChatMessage>, msg: ChatMessage) {
     messages.push(msg);
+    trim_history(messages);
+}
+
+fn trim_history(messages: &mut Vec<ChatMessage>) {
     let mut bytes = 0;
     let keep = messages
         .iter()
@@ -346,35 +423,169 @@ pub(super) fn push_message(messages: &mut Vec<ChatMessage>, msg: ChatMessage) {
         })
         .count();
     messages.drain(..messages.len() - keep);
+    fit_previews(messages, 1024 * 1024);
 }
 
-fn visible_message(payload: &Value) -> Option<(ChatRole, String, bool)> {
-    let kind = payload["type"].as_str()?;
-    if kind == "item_completed" {
-        let item = &payload["item"];
-        let role = match item["type"].as_str()? {
-            "UserMessage" => ChatRole::User,
-            "AgentMessage" => ChatRole::Assistant,
-            _ => return None,
-        };
-        let text = item["content"]
-            .as_array()?
-            .iter()
-            .filter_map(|part| match part["type"].as_str()? {
-                "Text" | "text" => part["text"].as_str(),
-                "image" | "local_image" | "localImage" => Some("[图片]"),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Some((role, text, true));
+pub(crate) fn fit_previews(messages: &mut [ChatMessage], mut remaining: usize) {
+    for message in messages.iter_mut().rev() {
+        for image in &mut message.images {
+            if image.png_base64.len() > remaining {
+                image.png_base64 = String::new();
+            } else {
+                remaining -= image.png_base64.len();
+            }
+        }
     }
-    let role = match kind {
-        "user_message" => ChatRole::User,
-        "agent_message" => ChatRole::Assistant,
+}
+
+fn remove_codex_markers(text: &mut String, part: &Value) {
+    let elements = part["text_elements"]
+        .as_array()
+        .or_else(|| part["textElements"].as_array());
+    let Some(elements) = elements else { return };
+    for element in elements.iter().rev() {
+        let range = element.get("byte_range").unwrap_or(&element["byteRange"]);
+        let bounds = range["start"].as_u64().zip(range["end"].as_u64());
+        let Some((start, end)) =
+            bounds.and_then(|(s, e)| Some((usize::try_from(s).ok()?, usize::try_from(e).ok()?)))
+        else {
+            continue;
+        };
+        let Some(marker) = element["placeholder"].as_str() else {
+            continue;
+        };
+        let Some(number) = marker
+            .strip_prefix("[Image #")
+            .and_then(|s| s.strip_suffix(']'))
+        else {
+            continue;
+        };
+        if number.parse::<u32>().is_ok() && text.get(start..end) == Some(marker) {
+            remove_marker(text, start, end);
+        }
+    }
+}
+
+fn visible_message<'a>(
+    record: &'a Value,
+    paths: &ImagePaths<'_>,
+) -> Option<(ChatMessage, Format, Option<&'a str>)> {
+    let payload = &record["payload"];
+    let kind = payload["type"].as_str()?;
+    let item = &payload["item"];
+    let (role, text, images, format) = match (record["type"].as_str()?, kind) {
+        ("event_msg", "item_completed")
+            if matches!(
+                item["type"].as_str(),
+                Some("UserMessage" | "AgentMessage" | "userMessage" | "agentMessage")
+            ) =>
+        {
+            let role = if matches!(item["type"].as_str(), Some("UserMessage" | "userMessage")) {
+                ChatRole::User
+            } else {
+                ChatRole::Assistant
+            };
+            let content = &item["content"];
+            let images = paths.blocks(content);
+            let text = item["text"].as_str().map(str::to_owned).unwrap_or_else(|| {
+                content
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| matches!(p["type"].as_str(), Some("Text" | "text")))
+                    .filter_map(|p| {
+                        let mut text = p["text"].as_str()?.to_owned();
+                        if role == ChatRole::User && !images.is_empty() {
+                            remove_codex_markers(&mut text, p);
+                        }
+                        Some(text)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+            (role, text, images, Format::Completed)
+        }
+        ("event_msg", "agent_message" | "user_message") => {
+            let role = if kind == "user_message" {
+                ChatRole::User
+            } else {
+                ChatRole::Assistant
+            };
+            let images = paths.legacy(payload);
+            let mut text = payload["message"].as_str().unwrap_or_default().to_owned();
+            if role == ChatRole::User && !images.is_empty() {
+                remove_codex_markers(&mut text, payload);
+            }
+            (role, text, images, Format::Legacy)
+        }
+        ("response_item", "message") => {
+            let role = match payload["role"].as_str()? {
+                "user" => ChatRole::User,
+                "assistant" if payload["channel"] != "analysis" => ChatRole::Assistant,
+                _ => return None,
+            };
+            // Raw input text can include injected system instructions. Only the
+            // public events above supply user-visible text.
+            (
+                role,
+                String::new(),
+                paths.blocks(&payload["content"]),
+                Format::ResponseImages,
+            )
+        }
+        ("response_item", "function_call_output" | "custom_tool_call_output")
+        | ("event_msg", "mcp_tool_call_end") => {
+            let output = if kind == "mcp_tool_call_end" {
+                &payload["result"]["Ok"]["content"]
+            } else {
+                &payload["output"]
+            };
+            let images = paths.blocks(output);
+            return (!images.is_empty()).then(|| {
+                (
+                    ChatMessage {
+                        role: ChatRole::Assistant,
+                        text: String::new(),
+                        images,
+                    },
+                    Format::Tool,
+                    payload["call_id"].as_str(),
+                )
+            });
+        }
+        ("response_item", "image_generation_call")
+        | ("event_msg", "image_generation_end")
+        | ("event_msg", "item_completed")
+            if kind != "item_completed"
+                || matches!(
+                    item["type"].as_str(),
+                    Some("ImageGeneration" | "imageGeneration")
+                ) =>
+        {
+            let generated = if kind == "item_completed" {
+                item
+            } else {
+                payload
+            };
+            if generated["status"] == "failed" {
+                return None;
+            }
+            let call = generated["call_id"]
+                .as_str()
+                .or_else(|| generated["id"].as_str());
+            return Some((
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    text: String::new(),
+                    images: vec![paths.generated(generated)],
+                },
+                Format::Generated,
+                call,
+            ));
+        }
         _ => return None,
     };
-    Some((role, payload["message"].as_str()?.to_owned(), false))
+    Some((ChatMessage { role, text, images }, format, None))
 }
 
 #[cfg(test)]
@@ -386,6 +597,123 @@ mod tests {
 
     const FIRST: &str = "019abc00-afed-7100-0000-000000000001";
     const OTHER: &str = "019abc00-afed-7100-0000-000000000002";
+
+    #[test]
+    fn merges_user_image_representations_and_shows_tool_images_without_private_text() {
+        let mut reader = Reader::default();
+        let data = super::super::images::SAMPLE_PNG;
+        let url = format!("data:image/png;base64,{data}");
+        let raw = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"internal context"}, {"type":"input_image","image_url":url}]}});
+        assert!(reader.event(FIRST, &raw));
+        assert!(reader.event(FIRST, &completed(FIRST, "UserMessage", "查看附件")));
+        let legacy = json!({"type":"event_msg","payload":{"type":"user_message","message":"查看附件","images":[url]}});
+        reader.event(FIRST, &legacy);
+        assert_eq!(reader.messages.len(), 1);
+        assert_eq!(reader.messages[0].text, "查看附件");
+        assert_eq!(reader.messages[0].images.len(), 1);
+        assert!(reader.messages[0].images[0].decode_preview().is_some());
+
+        let output = json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"tool","output":[
+            {"type":"input_text","text":"private log"}, {"type":"input_image","image_url":url}]}});
+        assert!(reader.event(FIRST, &output));
+        let generated = json!({"type":"event_msg","payload":{"type":"image_generation_end","call_id":"gen","result":data,"revised_prompt":"private"}});
+        let duplicate = json!({"type":"response_item","payload":{"type":"image_generation_call","id":"gen","status":"completed","result":data}});
+        assert!(reader.event(FIRST, &generated));
+        reader.event(FIRST, &duplicate);
+        assert_eq!(reader.messages.len(), 3);
+        for msg in &reader.messages[1..] {
+            assert_eq!(msg.role, ChatRole::Assistant);
+            assert_eq!(msg.text, "");
+            assert!(msg.images[0].decode_preview().is_some());
+        }
+    }
+
+    #[test]
+    fn native_image_paths_and_markers_are_replaced_by_inline_previews() {
+        let data = super::super::images::SAMPLE_PNG;
+        let url = format!("data:image/png;base64,{data}");
+        let text = "[Image #1] [Image #2]查看 [Image #1] 的区别";
+        let raw = json!({"type":"response_item", "payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"<image name=[Image #1] path=\"/private/secret.png\">"},
+            {"type":"input_image","image_url":url}, {"type":"input_text","text":"</image>"},
+            {"type":"input_image","image_url":url}, {"type":"input_text","text":text}]}});
+        let public = json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[
+            {"type":"local_image","path":"/private/secret.png"},{"type":"local_image","path":"/private/other.png"},
+            {"type":"text","text":text,"text_elements":[
+                {"byte_range":{"start":0,"end":10},"placeholder":"[Image #1]"},
+                {"byte_range":{"start":11,"end":21},"placeholder":"[Image #2]"}]}]}}});
+        let mut reader = Reader::default();
+        reader.event(FIRST, &raw);
+        reader.event(FIRST, &public);
+        assert_eq!(reader.messages.len(), 1);
+        assert_eq!(reader.messages[0].text, "查看 [Image #1] 的区别");
+        assert_eq!(reader.messages[0].images.len(), 2);
+        assert!(reader.messages[0]
+            .images
+            .iter()
+            .all(|i| i.decode_preview().is_some()));
+        assert!(!serde_json::to_string(&reader.messages)
+            .unwrap()
+            .contains("secret.png"));
+    }
+
+    #[test]
+    fn saved_image_from_project_is_resolved_on_the_endpoint() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let project = tempfile::tempdir().unwrap();
+        let image = project.path().join("output.png");
+        std::fs::write(
+            &image,
+            STANDARD.decode(super::super::images::SAMPLE_PNG).unwrap(),
+        )
+        .unwrap();
+        let mut reader = Reader::new(Some(project.path().to_owned()));
+        let event = json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":"ImageGeneration","id":"g","file_id":"opaque","saved_path":image,"status":"completed"}}});
+        assert!(reader.event(FIRST, &event));
+        let json = serde_json::to_string(&reader.messages[0]).unwrap();
+        assert!(!json.contains("output.png"));
+        let remote: ChatMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(remote.images[0].width, 2);
+        assert!(remote.images[0].decode_preview().is_some());
+    }
+
+    #[test]
+    fn generated_files_use_the_bound_rollouts_custom_codex_home() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions").join("2026/12/03");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let path = sessions.join(format!("rollout-date-{FIRST}.jsonl"));
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({"type":"session_meta","payload":{"source":"cli","id":FIRST}})
+            ),
+        )
+        .unwrap();
+        let mut reader = Reader::default();
+        reader.select(vec![path], None);
+        for (thread, expected) in [(FIRST, true), (OTHER, false)] {
+            let generated = home.path().join("generated_images").join(thread);
+            std::fs::create_dir_all(&generated).unwrap();
+            let path = generated.join("ig.png");
+            std::fs::write(
+                &path,
+                STANDARD.decode(super::super::images::SAMPLE_PNG).unwrap(),
+            )
+            .unwrap();
+            reader.event(FIRST, &json!({"type":"event_msg","payload":{"type":"image_generation_end","call_id":thread,"saved_path":path}}));
+            assert_eq!(
+                reader.messages.last().unwrap().images[0]
+                    .decode_preview()
+                    .is_some(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn codex_question_tracks_call_identity_until_answer_abort_or_reset() {
@@ -521,7 +849,8 @@ mod tests {
             reader.messages,
             vec![ChatMessage {
                 role: ChatRole::User,
-                text: "你好".into()
+                text: "你好".into(),
+                images: Vec::new(),
             }]
         );
         assert_eq!(reader.read().unwrap(), (false, false));
@@ -540,7 +869,8 @@ mod tests {
             reader.messages[1],
             ChatMessage {
                 role: ChatRole::Assistant,
-                text: "一\n二".into()
+                text: "一\n二".into(),
+                images: Vec::new(),
             }
         );
     }

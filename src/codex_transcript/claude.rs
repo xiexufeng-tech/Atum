@@ -1,8 +1,9 @@
 //! Claude Code tracks its current session in a per-process registry. Transcripts
 //! are opened only briefly for appends, so an open file or cwd cannot identify it.
 use super::{
-    rollout, ChatMessage, ChatOption, ChatProvider, ChatQuestion, ChatRole, Jsonl, Process, State,
-    TurnPreview,
+    images::{remove_marker, ImagePaths, MAX_IMAGES},
+    rollout, ChatImage, ChatMessage, ChatOption, ChatProvider, ChatQuestion, ChatRole, Jsonl,
+    Process, State, TurnPreview,
 };
 use crate::render_signal::RenderSignal;
 use serde::Deserialize;
@@ -105,6 +106,7 @@ impl Source {
 
 #[derive(Default)]
 struct Reader {
+    cwd: Option<PathBuf>,
     source: Option<Source>,
     path: Option<PathBuf>,
     next_scan: Option<Instant>,
@@ -170,7 +172,7 @@ impl Reader {
         let (read, pending) = self
             .tail
             .read(path, |record| match record {
-                Some(record) => conversation.event(id, record),
+                Some(record) => conversation.event_at(id, record, self.cwd.as_deref()),
                 None => {
                     *conversation = Conversation::default();
                     true
@@ -228,7 +230,16 @@ impl Conversation {
         }
     }
 
+    #[cfg(test)]
     fn event(&mut self, id: &str, record: &Value) -> bool {
+        self.event_at(id, record, None)
+    }
+
+    fn event_at(&mut self, id: &str, record: &Value, cwd: Option<&Path>) -> bool {
+        let paths = ImagePaths {
+            cwd,
+            codex_thread: None,
+        };
         if record["sessionId"] != id
             || record["isSidechain"] == true
             || record["agentId"].is_string()
@@ -273,6 +284,21 @@ impl Conversation {
                     .unwrap_or_default();
                 let result = blocks.iter().any(|b| b["type"] == "tool_result");
                 if result {
+                    if visible {
+                        let images: Vec<_> = blocks
+                            .iter()
+                            .filter(|block| {
+                                block["type"] == "tool_result" && block["is_error"] != true
+                            })
+                            .flat_map(|block| block["content"].as_array().into_iter().flatten())
+                            .filter_map(|block| paths.block(block))
+                            .take(MAX_IMAGES)
+                            .collect();
+                        if !images.is_empty() {
+                            self.push(ChatRole::Assistant, String::new(), images);
+                            changed = true;
+                        }
+                    }
                     if self.question_call.as_ref().is_some_and(|call| {
                         blocks.iter().any(|b| b["tool_use_id"] == call.as_str())
                     }) {
@@ -287,7 +313,7 @@ impl Conversation {
                             .collect::<Vec<_>>()
                             .join("\n\n");
                         if !answer.is_empty() {
-                            self.push(ChatRole::User, answer);
+                            self.push(ChatRole::User, answer, Vec::new());
                         }
                         self.questions.clear();
                         self.question_call = None;
@@ -298,8 +324,25 @@ impl Conversation {
                         .as_str()
                         .is_none_or(|kind| kind == "human")
                 {
-                    if let Some((text, local_command)) = user_text(record) {
-                        self.push(ChatRole::User, text);
+                    let images = paths.blocks(&message["content"]);
+                    let user = user_text(record).or_else(|| {
+                        (!images.is_empty() && visible_text(&message["content"]).is_none())
+                            .then(|| (String::new(), false))
+                    });
+                    if let Some((mut text, local_command)) = user {
+                        for id in record["imagePasteIds"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .take(images.len())
+                            .filter_map(Value::as_u64)
+                        {
+                            let marker = format!("[Image #{id}]");
+                            if let Some(start) = text.find(&marker) {
+                                remove_marker(&mut text, start, start + marker.len());
+                            }
+                        }
+                        self.push(ChatRole::User, text, images);
                         self.questions.clear();
                         self.question_call = None;
                         self.active = !local_command;
@@ -322,8 +365,11 @@ impl Conversation {
                         }
                     }
                 }
-                if let Some(text) = visible_text(&message["content"]) {
-                    self.push(ChatRole::Assistant, text);
+                let mut text = visible_text(&message["content"]).unwrap_or_default();
+                let mut images = paths.blocks(&message["content"]);
+                paths.markdown(&mut text, &mut images);
+                if !text.trim().is_empty() || !images.is_empty() {
+                    self.push(ChatRole::Assistant, text, images);
                     changed = true;
                 }
                 if matches!(
@@ -348,9 +394,9 @@ impl Conversation {
         changed
     }
 
-    fn push(&mut self, role: ChatRole, mut text: String) {
+    fn push(&mut self, role: ChatRole, mut text: String, images: Vec<ChatImage>) {
         rollout::limit_text(&mut text);
-        rollout::push_message(&mut self.messages, ChatMessage { role, text });
+        rollout::push_message(&mut self.messages, ChatMessage { role, text, images });
         self.message_count += 1;
     }
 }
@@ -478,7 +524,10 @@ pub(super) async fn follow(
     .await
     .ok()
     .flatten();
-    let mut reader = Reader::default();
+    let mut reader = Reader {
+        cwd: crate::platform::process_cwd(process.pid),
+        ..Reader::default()
+    };
     let mut revision = 0;
     loop {
         let Some(shared) = owner.upgrade() else {
@@ -557,6 +606,73 @@ mod tests {
 
     fn event(id: &str, uuid: &str, role: &str, content: Value) -> Value {
         json!({"type":role,"sessionId":id,"uuid":uuid,"isSidechain":false,"message":{"role":role,"content":content}})
+    }
+
+    #[test]
+    fn retains_image_only_turns_and_tool_result_images_while_hiding_private_blocks() {
+        let mut conversation = Conversation::default();
+        let block = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":super::super::images::SAMPLE_PNG}});
+        conversation.event(FIRST, &event(FIRST, "u", "user", json!([block])));
+        conversation.event(
+            FIRST,
+            &event(
+                FIRST,
+                "a",
+                "assistant",
+                json!([
+            {"type":"text","text":"示意图"}, block, {"type":"thinking","thinking":"private"}]),
+            ),
+        );
+        let result = event(
+            FIRST,
+            "tool",
+            "user",
+            json!([{"type":"tool_result","tool_use_id":"t","content":[
+            {"type":"text","text":"private data"}, block]}]),
+        );
+        conversation.event(FIRST, &result);
+        let mut meta = result;
+        meta["uuid"] = json!("hidden");
+        meta["isMeta"] = json!(true);
+        conversation.event(FIRST, &meta);
+        assert_eq!(conversation.messages.len(), 3);
+        assert_eq!(conversation.messages[0].role, ChatRole::User);
+        assert_eq!(conversation.messages[0].text, "");
+        assert_eq!(conversation.messages[1].text, "示意图");
+        assert_eq!(conversation.messages[2].role, ChatRole::Assistant);
+        assert_eq!(conversation.messages[2].text, "");
+        for message in &conversation.messages {
+            assert_eq!(message.images.len(), 1);
+            assert!(message.images[0].decode_preview().is_some());
+        }
+    }
+
+    #[test]
+    fn native_image_paste_ids_remove_only_the_corresponding_markers() {
+        let mut conversation = Conversation::default();
+        let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":super::super::images::SAMPLE_PNG}});
+        let mut user = event(
+            FIRST,
+            "u",
+            "user",
+            json!([
+            {"type":"text","text":"[Image #3] [Image #5]check-images [Image #3]"},image,image]),
+        );
+        user["origin"] = json!({"kind":"human"});
+        user["imagePasteIds"] = json!([3, 5]);
+        assert!(conversation.event(FIRST, &user));
+        assert_eq!(conversation.messages[0].text, "check-images [Image #3]");
+        assert_eq!(conversation.messages[0].images.len(), 2);
+        let mut metadata = event(
+            FIRST,
+            "m",
+            "user",
+            json!([
+            {"type":"text","text":"[Image: source: /private/secret.png]"}]),
+        );
+        metadata["isMeta"] = json!(true);
+        conversation.event(FIRST, &metadata);
+        assert_eq!(conversation.messages.len(), 1);
     }
 
     #[test]

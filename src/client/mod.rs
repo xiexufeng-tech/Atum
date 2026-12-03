@@ -15,6 +15,7 @@
 
 mod attach;
 mod catalog_reload;
+pub(crate) mod chat_images;
 mod clipboard_forwarding;
 mod clipboard_images;
 mod config_reload;
@@ -1038,6 +1039,19 @@ async fn run_client_loop(
                                 image,
                                 "file drop",
                             )?;
+                            continue;
+                        }
+                    }
+                    // Some terminal emulators drop a file as a single unbracketed path.
+                    if matches!(data.first(), Some(b'/' | b'\'' | b'"')) {
+                        let shell = state.shell.as_mut().expect("checked shell mode");
+                        if std::str::from_utf8(&data).is_ok_and(|text| shell.drop_chat_image(text))
+                        {
+                            if let Some(frame) =
+                                shell.compose(state.reported_size.0, state.reported_size.1)
+                            {
+                                state.present_frame(frame);
+                            }
                             continue;
                         }
                     }
@@ -2306,12 +2320,8 @@ async fn run_client_loop(
                                         answer,
                                         result.error.as_deref(),
                                     ),
-                                    None if host.is_none() => shell.codex_chat_submit_result(
-                                        &request.pane_id,
-                                        &request.binding,
-                                        &request.text,
-                                        result.error.as_deref(),
-                                    ),
+                                    None if host.is_none() => shell
+                                        .codex_chat_submit_result(request, result.error.as_deref()),
                                     None => false,
                                 };
                             if repaint {

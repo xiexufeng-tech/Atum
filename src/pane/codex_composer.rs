@@ -19,6 +19,25 @@ impl QueuedInput {
 }
 
 impl PaneRuntime {
+    pub(crate) fn chat_input_time(&self) -> Option<std::time::Instant> {
+        self.last_composer_input.get().map(|input| input.queued)
+    }
+
+    pub(crate) fn chat_attachment_editor(&self, provider: ChatProvider) -> Option<String> {
+        let _guard = self.content_write_lock.lock().ok()?;
+        let seq = self.content_seq();
+        if !seq.is_multiple_of(2)
+            || self
+                .last_composer_input
+                .get()
+                .is_some_and(|input| input.may_be_pending(seq))
+        {
+            return None;
+        }
+        let core = self.terminal.ghostty.core.lock().ok()?;
+        attachment_editor_at_cursor(&core.terminal, provider)
+    }
+
     pub(crate) fn chat_composer_empty(&self, provider: ChatProvider) -> bool {
         let Ok(_output) = self.content_write_lock.lock() else {
             return false;
@@ -57,6 +76,54 @@ impl PaneRuntime {
         }
         .unwrap_or(false)
     }
+}
+
+// Both CLIs resolve a pasted path asynchronously. Only submit when the live
+// editor contains exactly the native attachment chips, including wrapped rows.
+fn attachment_editor_at_cursor(
+    terminal: &crate::ghostty::Terminal,
+    provider: ChatProvider,
+) -> Option<String> {
+    use super::codex_question::Row;
+    if !terminal
+        .mode_get(crate::ghostty::MODE_BRACKETED_PASTE)
+        .ok()?
+        || terminal
+            .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+            .ok()?
+    {
+        return None;
+    }
+    let y = terminal.scrollback_rows().ok()? + usize::from(terminal.cursor_y().ok()?);
+    let prompt = match provider {
+        ChatProvider::Codex => '›',
+        ChatProvider::Claude => '❯',
+    };
+    let mut parts = Vec::new();
+    for row_y in (y.saturating_sub(12)..=y).rev() {
+        let row = Row::read(terminal, row_y)?;
+        if row.indent == Some(0) && row.text.starts_with(prompt) {
+            if provider == ChatProvider::Codex && (!row.first_style.bold || row.first_style.faint) {
+                return None;
+            }
+            if provider == ChatProvider::Claude {
+                let rule = Row::read(terminal, row_y.checked_sub(1)?)?;
+                if !rule.text.starts_with("───") || !rule.text.chars().all(|ch| ch == '─') {
+                    return None;
+                }
+            }
+            parts.push(row.text[prompt.len_utf8()..].to_owned());
+            let compact: String = parts
+                .iter()
+                .rev()
+                .flat_map(|s| s.chars())
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            return Some(compact);
+        }
+        parts.push(row.text);
+    }
+    None
 }
 
 // Claude draws its own cursor inside a one-line input box. Checking both rules

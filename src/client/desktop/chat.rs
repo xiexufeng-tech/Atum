@@ -1,3 +1,4 @@
+mod attachments;
 mod draft;
 mod question;
 
@@ -5,6 +6,7 @@ use super::{ClientLoopEvent, CELL_HEIGHT, CELL_WIDTH};
 use crate::client::endpoint::ClientEndpointId;
 use crate::codex_transcript::{ChatMessage, ChatProvider, ChatQuestion, ChatRole};
 use crate::protocol::{CodexChatResult, CodexChatSubmit};
+use attachments::{Attachments, MessageRow};
 use draft::Draft;
 use gpui::{
     canvas, div, fill, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context,
@@ -26,6 +28,7 @@ pub(crate) struct DesktopChatPanel {
     pub(crate) rect: Rect,
     pub(crate) focused: bool,
     pub(crate) provider: ChatProvider,
+    pub(crate) supports_image_input: bool,
     pub(crate) messages: Vec<ChatMessage>,
     pub(crate) question: Option<ChatQuestion>,
 }
@@ -78,11 +81,13 @@ impl Panels {
             });
             view.update(cx, |chat, cx| {
                 chat.provider = p.provider;
+                chat.supports_image_input = p.supports_image_input;
                 chat.present_question(p.question, cx);
-                if chat.messages != p.messages {
+                if chat.messages.iter().map(|row| &row.message).ne(&p.messages) {
                     let at_bottom =
                         chat.history.max_offset().height + chat.history.offset().y <= px(2.);
-                    chat.messages = p.messages;
+                    chat.messages =
+                        MessageRow::update(std::mem::take(&mut chat.messages), p.messages, cx);
                     if at_bottom {
                         chat.history.scroll_to_bottom();
                     }
@@ -118,6 +123,8 @@ impl Panels {
         self.editors.retain(|key, view| {
             visible.iter().any(|(other, _)| key == other)
                 || !view.read(cx).draft.text.is_empty()
+                || !view.read(cx).attachments.images.is_empty()
+                || view.read(cx).attachments.loading
                 || view.read(cx).pending.is_some()
                 || view
                     .read(cx)
@@ -174,15 +181,15 @@ impl Panels {
                     chat.answer_result(answer, error, cx);
                     return;
                 }
-                let text = request.text;
-                if chat
-                    .pending
-                    .as_ref()
-                    .is_some_and(|(pending, _)| *pending == text)
-                {
+                if chat.pending.as_ref().is_some_and(|pending| {
+                    pending.id == request.request_id && pending.text == request.text
+                }) {
                     chat.pending = None;
-                    if error.is_none() && chat.draft.text == text && chat.draft.marked.is_none() {
-                        chat.draft = Draft::default();
+                    if error.is_none() {
+                        chat.attachments.clear();
+                        if chat.draft.text == request.text && chat.draft.marked.is_none() {
+                            chat.draft = Draft::default();
+                        }
                         chat.history.scroll_to_bottom();
                     }
                     chat.error = error;
@@ -207,21 +214,29 @@ impl Panels {
     }
 }
 
+struct PendingMessage {
+    id: u64,
+    text: String,
+    _timeout: gpui::Task<()>,
+}
+
 struct Chat {
     target: Target,
+    supports_image_input: bool,
     provider: ChatProvider,
     focus: FocusHandle,
     terminal: FocusHandle,
     input: mpsc::UnboundedSender<ClientLoopEvent>,
-    messages: Vec<ChatMessage>,
+    messages: Vec<MessageRow>,
     question: Option<QuestionCard>,
     history: ScrollHandle,
     composer: ScrollHandle,
     draft: Draft,
+    attachments: Attachments,
     layout: Option<TextLayout>,
     dragging: bool,
     follow_caret: bool,
-    pending: Option<(String, gpui::Task<()>)>,
+    pending: Option<PendingMessage>,
     error: Option<String>,
 }
 
@@ -252,6 +267,7 @@ impl Chat {
         .detach();
         Self {
             target,
+            supports_image_input: false,
             provider,
             focus,
             terminal,
@@ -261,6 +277,7 @@ impl Chat {
             history: ScrollHandle::new(),
             composer: ScrollHandle::new(),
             draft: Draft::default(),
+            attachments: Attachments::default(),
             layout: None,
             dragging: false,
             follow_caret: false,
@@ -274,10 +291,21 @@ impl Chat {
             || self.question.is_some()
             || self.target.binding.is_empty()
             || self.draft.marked.is_some()
-            || self.draft.text.trim().is_empty()
+            || self.attachments.loading
+            || (self.draft.text.trim().is_empty() && self.attachments.images.is_empty())
         {
             return;
         }
+        if !self.attachments.images.is_empty() && !self.supports_image_input {
+            self.error = Some("当前会话后台不支持图片。请升级 Atum 后台后再发送。".into());
+            cx.notify();
+            return;
+        }
+        let request_id = if self.attachments.images.is_empty() {
+            0
+        } else {
+            crate::protocol::next_chat_request_id()
+        };
         if self
             .input
             .send(ClientLoopEvent::DesktopChatSend {
@@ -287,14 +315,26 @@ impl Chat {
                     binding: self.target.binding.clone(),
                     text: self.draft.text.clone(),
                     answer: None,
+                    request_id,
+                    images: self
+                        .attachments
+                        .images
+                        .iter()
+                        .map(|image| image.upload.clone())
+                        .collect(),
                 },
             })
             .is_ok()
         {
             self.error = None;
+            let timeout_secs = if self.attachments.images.is_empty() {
+                12
+            } else {
+                30
+            };
             let timeout = cx
                 .background_executor()
-                .timer(std::time::Duration::from_secs(12));
+                .timer(std::time::Duration::from_secs(timeout_secs));
             let task = cx.spawn(async move |chat, cx| {
                 timeout.await;
                 let _ = chat.update(cx, |chat, cx| {
@@ -303,7 +343,11 @@ impl Chat {
                     cx.notify();
                 });
             });
-            self.pending = Some((self.draft.text.clone(), task));
+            self.pending = Some(PendingMessage {
+                id: request_id,
+                text: self.draft.text.clone(),
+                _timeout: task,
+            });
         } else {
             self.error = Some("会话连接已断开。".into());
         }
@@ -377,11 +421,7 @@ impl Chat {
         let shortcut = key.modifiers.platform || key.modifiers.control;
         let shift = key.modifiers.shift;
         match key.key.as_str() {
-            "v" if shortcut => {
-                if let Some(s) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.replace_editor_text(None, &s);
-                }
-            }
+            "v" if shortcut => self.paste(cx),
             "a" if shortcut => {
                 self.active_draft_mut().anchor = 0;
                 self.active_draft_mut().cursor = self.active_draft().text.len();
@@ -604,7 +644,8 @@ impl Render for Chat {
                 },
             ));
         }
-        for message in &self.messages {
+        for row in &self.messages {
+            let message = &row.message;
             let label = match message.role {
                 ChatRole::User => "你",
                 ChatRole::Assistant => self.provider.label(),
@@ -620,20 +661,24 @@ impl Render for Chat {
                             .text_color(rgb(0xa8a8a8))
                             .child(label),
                     )
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .line_height(px(21.))
-                            .child(message.text.clone()),
-                    ),
+                    .when(!message.text.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(21.))
+                                .child(message.text.clone()),
+                        )
+                    })
+                    .children(row.previews.iter().cloned()),
             );
         }
         let enabled = if self.custom_answer_active() {
             self.question.as_ref().is_some_and(|card| card.ready())
         } else {
-            self.pending.is_none()
+            self.pending.is_none() && !self.attachments.loading
         } && !self.target.binding.is_empty()
-            && !self.active_draft().text.trim().is_empty()
+            && (!self.active_draft().text.trim().is_empty()
+                || (self.question.is_none() && !self.attachments.images.is_empty()))
             && self.active_draft().marked.is_none();
         let send = div()
             .id("send")
@@ -679,6 +724,10 @@ impl Render for Chat {
                     .child(format!("{} Chat", self.provider.label())),
             )
             .child(history)
+            .when(
+                self.question.is_none() && !self.attachments.images.is_empty(),
+                |panel| panel.child(self.attachment_strip(cx)),
+            )
             .when_some(self.error.clone(), |panel, error| {
                 panel.child(
                     div()
@@ -707,6 +756,9 @@ impl Render for Chat {
                             .border_t_1()
                             .border_color(rgb(0x444444))
                             .bg(rgb(0x282828))
+                            .when(self.question.is_none(), |composer| {
+                                composer.child(self.attach_button(cx))
+                            })
                             .child(self.editor(window, cx))
                             .child(send),
                     )

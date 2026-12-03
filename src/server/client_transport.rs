@@ -636,6 +636,11 @@ pub(crate) enum ServerEvent {
         cell_height_px: u32,
         pixel_mouse: bool,
     },
+    PollChatImages {
+        client_id: u64,
+        request: protocol::CodexChatSubmit,
+        pending: crate::server::headless::PendingChatImages,
+    },
     CodexChatSubmit {
         client_id: u64,
         request: protocol::CodexChatSubmit,
@@ -1488,7 +1493,7 @@ fn client_read_loop_with_endpoint_controls(
                 }
             }
             ClientMessage::EndpointControl { kind, data }
-                if kind == protocol::CODEX_CHAT_SUBMIT =>
+                if kind == protocol::CODEX_CHAT_SUBMIT || kind == protocol::CHAT_IMAGE_SUBMIT =>
             {
                 let Ok(request) = serde_json::from_str(&data) else {
                     continue;

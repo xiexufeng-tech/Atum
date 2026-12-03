@@ -75,6 +75,8 @@ use crate::server::socket_paths::{
 use crate::server::terminal_attach::paste_payload_for_runtime;
 
 mod bootstrap;
+mod chat_images;
+pub(crate) use chat_images::PendingChatImages;
 mod client_views;
 mod endpoint_requests;
 mod lifecycle;
@@ -1154,11 +1156,11 @@ impl HeadlessServer {
         }
     }
 
-    fn submit_codex_chat(
+    fn chat_target(
         &self,
         client_id: u64,
         request: &protocol::CodexChatSubmit,
-    ) -> Result<(), String> {
+    ) -> Result<&crate::terminal::TerminalRuntime, String> {
         let inactive = || "会话已切换或退出。消息未发送。".to_owned();
         if self.handoff_in_progress
             || !self
@@ -1185,10 +1187,31 @@ impl HeadlessServer {
         if !runtime.codex_chat_binding_is_current(&request.binding) {
             return Err(inactive());
         }
+        Ok(runtime)
+    }
+
+    fn submit_codex_chat(
+        &self,
+        client_id: u64,
+        request: &protocol::CodexChatSubmit,
+    ) -> Result<(), String> {
+        let runtime = self.chat_target(client_id, request)?;
         if let Some(answer) = &request.answer {
             return runtime.answer_codex_question(&request.binding, answer);
         }
-        if request.text.trim().is_empty()
+        self.check_chat_composer(request, runtime)?;
+        let bytes = app::codex_chat_submission(runtime, &request.text);
+        runtime
+            .try_send_bytes(bytes.into())
+            .map_err(|_| "终端输入队列暂不可用，请重试。".into())
+    }
+
+    fn check_chat_composer(
+        &self,
+        request: &protocol::CodexChatSubmit,
+        runtime: &crate::terminal::TerminalRuntime,
+    ) -> Result<(), String> {
+        if (request.text.trim().is_empty() && request.images.is_empty())
             || request.text.len() > protocol::MAX_CHAT_INPUT
             || request
                 .text
@@ -1197,20 +1220,20 @@ impl HeadlessServer {
         {
             return Err("消息为空、超过 64 KiB 或包含终端控制字符。".into());
         }
-        if self.app.state.workspaces[ws]
-            .terminal_id(id)
+        let blocked = self
+            .app
+            .parse_pane_id(&request.pane_id)
+            .and_then(|(ws, id)| self.app.state.workspaces[ws].terminal_id(id))
             .and_then(|id| self.app.state.terminals.get(id))
-            .is_some_and(|terminal| terminal.state == crate::detect::AgentState::Blocked)
+            .is_some_and(|terminal| terminal.state == crate::detect::AgentState::Blocked);
+        if blocked
             || !runtime.chat_composer_empty(crate::codex_transcript::ChatProvider::from_binding(
                 &request.binding,
             ))
         {
             return Err("请先在左侧终端完成当前交互或清空草稿，再发送消息。".into());
         }
-        let bytes = app::codex_chat_submission(runtime, &request.text);
-        runtime
-            .try_send_bytes(bytes.into())
-            .map_err(|_| "终端输入队列暂不可用，请重试。".into())
+        Ok(())
     }
 
     fn stage_client_clipboard_image(
@@ -2416,17 +2439,27 @@ impl HeadlessServer {
                     },
                 )
             }
-            ServerEvent::CodexChatSubmit { client_id, request } => {
-                let error = self.submit_codex_chat(client_id, &request).err();
-                let result = protocol::CodexChatResult { request, error };
-                self.send_to_client(
-                    client_id,
-                    ServerMessage::EndpointControl {
-                        kind: protocol::CODEX_CHAT_RESULT.into(),
-                        data: serde_json::to_string(&result)
-                            .expect("serialize Codex acknowledgment"),
-                    },
-                );
+            ServerEvent::CodexChatSubmit {
+                client_id,
+                mut request,
+            } => {
+                if request.images.is_empty() {
+                    let error = self.submit_codex_chat(client_id, &request).err();
+                    self.chat_receipt(client_id, request, error);
+                } else {
+                    match self.start_chat_images(client_id, &mut request) {
+                        Ok(pending) => self.poll_chat_images(client_id, request, pending),
+                        Err(error) => self.chat_receipt(client_id, request, Some(error)),
+                    }
+                }
+                false
+            }
+            ServerEvent::PollChatImages {
+                client_id,
+                request,
+                pending,
+            } => {
+                self.poll_chat_images(client_id, request, pending);
                 false
             }
             ServerEvent::ClientShellPaneInput {

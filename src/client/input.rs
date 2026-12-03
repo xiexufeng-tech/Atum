@@ -299,12 +299,25 @@ fn filter_direct_input(
 
 #[cfg(unix)]
 fn send_unix_input_chunks(
-    chunks: Vec<Vec<u8>>,
+    mut chunks: Vec<Vec<u8>>,
     event_tx: &mpsc::Sender<ClientLoopEvent>,
     pending_palette: &mut Vec<Vec<u8>>,
     sgr_pixels: bool,
     geometry: Option<crate::input::mouse::HostGeometry>,
 ) -> bool {
+    // An unbracketed file drop arrives in one read, but the framer splits plain
+    // text into keys. Keep the path together so the selected input target can
+    // import it. Non-image targets still parse the original bytes normally.
+    if chunks.len() > 1 && matches!(chunks[0].first(), Some(b'/' | b'\'' | b'"')) {
+        let bytes = chunks.concat();
+        if std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(super::clipboard_images::chat_image_path)
+            .is_some()
+        {
+            chunks = vec![bytes];
+        }
+    }
     for data in chunks {
         let palette_response = std::str::from_utf8(&data)
             .ok()
@@ -499,6 +512,23 @@ mod tests {
         let mut filter = super::super::direct_graphics::InputFilter::default();
         assert!(filter_direct_input(b"typed", &mut filter, &response, &active).is_none());
         assert!(!filter.has_pending());
+    }
+
+    #[test]
+    fn plain_image_drop_reaches_the_shell_in_one_event() {
+        let bytes = br#"'/tmp/my photo.png' "#;
+        let mut framer = crate::raw_input::RawInputByteFramer::for_host_input();
+        let chunks = framer.push(bytes);
+        let (tx, mut rx) = mpsc::channel(bytes.len());
+        assert!(send_unix_input_chunks(
+            chunks,
+            &tx,
+            &mut Vec::new(),
+            false,
+            None
+        ));
+        assert!(matches!(rx.try_recv(), Ok(ClientLoopEvent::StdinInput(data)) if data == bytes));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

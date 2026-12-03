@@ -5,6 +5,7 @@ fn projected() -> ClientShellSnapshot {
     let mut projection = snapshot();
     projection.panes[0].codex_chat = Some(CodexChat {
         provider: crate::codex_transcript::ChatProvider::Codex,
+        supports_image_input: true,
         binding: "session-a".into(),
         question: None,
         messages: (0..20)
@@ -15,6 +16,7 @@ fn projected() -> ClientShellSnapshot {
                     ChatRole::Assistant
                 },
                 text: format!("Message-{n:02}"),
+                images: Vec::new(),
             })
             .collect(),
     });
@@ -79,15 +81,171 @@ fn codex_chat_routes_paste_send_and_ack_to_the_current_binding() {
         ("pane_1", "session-a", text)
     );
     assert!(key(&mut state, KeyCode::Enter).requests.is_empty());
-    assert!(state.codex_chat_submit_result("pane_1", "session-a", text, Some("try again")));
-    assert!(!key(&mut state, KeyCode::Enter).requests.is_empty());
-    assert!(state.codex_chat_submit_result("pane_1", "session-a", text, None));
+    assert!(state.codex_chat_submit_result(&request, Some("try again")));
+    let retry = submit_request(&mut state);
+    assert!(!state.codex_chat_submit_result(&request, None));
+    assert!(state.codex_chat_submit_result(&retry, None));
     assert!(key(&mut state, KeyCode::Enter).requests.is_empty());
     key(&mut state, KeyCode::Esc);
     let input = key(&mut state, KeyCode::Char('x'));
     assert!(
         matches!(input.requests.as_slice(), [ClientMessage::ClientShellPaneInput { pane_id, .. }] if pane_id=="pane_1")
     );
+}
+
+fn submit_request(state: &mut ClientShellState) -> crate::protocol::CodexChatSubmit {
+    let sent = key(state, KeyCode::Enter);
+    let [ClientMessage::EndpointControl { data, .. }] = &sent.requests[..] else {
+        panic!("expected a chat request")
+    };
+    serde_json::from_str(data).unwrap()
+}
+
+fn red_png() -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(8, 4, image::Rgb([255, 0, 0]))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
+}
+
+fn has_red_preview(frame: &FrameData) -> bool {
+    let red = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(255, 0, 0));
+    frame
+        .cells
+        .iter()
+        .any(|cell| cell.symbol == "▀" && cell.fg == red && cell.bg == red)
+}
+
+#[test]
+fn chat_image_only_draft_survives_failure_and_keeps_new_edits_on_ack() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let mut state = state();
+    key(&mut state, KeyCode::F(6));
+    let bytes = red_png();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("my image.png");
+    std::fs::write(&path, &bytes).unwrap();
+    let paste = || RawInputEvent::Paste(format!("'{}'", path.display()));
+
+    state.handle_raw_events(vec![paste()]);
+    assert!(has_red_preview(&state.compose(106, 20).unwrap()));
+    let first = submit_request(&mut state);
+    assert!(first.text.is_empty());
+    assert_eq!(first.images.len(), 1);
+    assert_eq!(
+        STANDARD.decode(&first.images[0].data_base64).unwrap(),
+        bytes
+    );
+    assert!(key(&mut state, KeyCode::Enter).requests.is_empty());
+    assert!(state.codex_chat_submit_result(&first, Some("failed")));
+    let retry = submit_request(&mut state);
+    assert_eq!(retry.images, first.images);
+    state.handle_raw_events(vec![paste(), RawInputEvent::Paste("next".into())]);
+    let mut other = retry.clone();
+    other.binding = "session-b".into();
+    assert!(!state.codex_chat_submit_result(&other, None));
+    assert!(!state.codex_chat_submit_result(&first, None));
+    assert!(state.codex_chat_submit_result(&retry, None));
+    let next = submit_request(&mut state);
+    assert_eq!(next.text, "next");
+    assert_eq!(next.images.len(), 1);
+}
+
+#[test]
+fn chat_history_previews_both_roles_and_backspace_removes_the_last_draft_image() {
+    let mut state = state();
+    let bytes = red_png();
+    let preview = crate::codex_transcript::ChatImage::from_bytes(&bytes).unwrap();
+    for role in [ChatRole::User, ChatRole::Assistant] {
+        let mut snapshot = projected();
+        snapshot.panes[0].codex_chat.as_mut().unwrap().messages = vec![ChatMessage {
+            role,
+            text: String::new(),
+            images: vec![preview.clone()],
+        }];
+        state.set_snapshot(Box::new(snapshot));
+        assert!(has_red_preview(&state.compose(106, 20).unwrap()));
+    }
+    key(&mut state, KeyCode::F(6));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("image.png");
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(state.drop_chat_image(path.to_str().unwrap()));
+    key(&mut state, KeyCode::Backspace);
+    assert!(key(&mut state, KeyCode::Enter).requests.is_empty());
+    assert!(state.drop_chat_image(path.to_str().unwrap()));
+    let mut snapshot = projected();
+    snapshot.panes[0].codex_chat.as_mut().unwrap().binding = "new session".into();
+    state.set_snapshot(Box::new(snapshot));
+    state.compose(106, 20).unwrap();
+    key(&mut state, KeyCode::F(6));
+    assert!(key(&mut state, KeyCode::Enter).requests.is_empty());
+}
+
+#[test]
+fn remote_chat_imports_local_bracketed_image_drop_without_sending_a_pty_event() {
+    let mut state = state();
+    let profile = SavedSshEndpoint {
+        id: crate::client::endpoint::ProfileId::generate(),
+        label: "Remote".into(),
+        target: "remote.example".into(),
+        session: "tests".into(),
+        enabled: true,
+    };
+    let endpoint = ClientEndpointId::Ssh(profile.id.clone());
+    state.set_endpoint_catalog(&[profile]);
+    state.set_endpoint_status(&endpoint, ClientEndpointStatus::Online);
+    let mut snapshot = projected();
+    snapshot.boot_id = "remote-boot".into();
+    state.set_endpoint_snapshot(&endpoint, Box::new(snapshot));
+    assert!(state.activate_endpoint_projection(&endpoint));
+    let mut surface = full_surface(&state);
+    surface.boot_id = "remote-boot".into();
+    state.set_pane_surface(surface);
+    state.compose(106, 20).unwrap();
+
+    key(&mut state, KeyCode::F(6));
+    assert_eq!(state.clipboard_image_target(), None);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local-only.png");
+    std::fs::write(&path, red_png()).unwrap();
+    let bytes = format!("\x1b[200~'{}'\x1b[201~", path.display());
+    let paste = state.handle_input_bytes(bytes.as_bytes());
+    assert!(paste.repaint && paste.requests.is_empty());
+    let sent = submit_request(&mut state);
+    assert!(sent.text.is_empty());
+    assert_eq!(sent.images.len(), 1);
+}
+
+#[test]
+fn old_server_blocks_attachment_submission_but_keeps_the_draft() {
+    let mut state = state();
+    let mut snapshot = projected();
+    snapshot.panes[0]
+        .codex_chat
+        .as_mut()
+        .unwrap()
+        .supports_image_input = false;
+    state.set_snapshot(Box::new(snapshot.clone()));
+    state.compose(106, 20).unwrap();
+    key(&mut state, KeyCode::F(6));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("image.png");
+    std::fs::write(&path, red_png()).unwrap();
+    assert!(state.drop_chat_image(path.to_str().unwrap()));
+    assert!(key(&mut state, KeyCode::Enter).requests.is_empty());
+    assert!(state.endpoint_error.as_deref().unwrap().contains("升级"));
+
+    snapshot.panes[0]
+        .codex_chat
+        .as_mut()
+        .unwrap()
+        .supports_image_input = true;
+    state.set_snapshot(Box::new(snapshot));
+    state.compose(106, 20).unwrap();
+    assert_eq!(submit_request(&mut state).images.len(), 1);
 }
 
 #[test]

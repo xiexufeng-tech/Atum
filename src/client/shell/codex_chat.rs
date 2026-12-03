@@ -1,9 +1,11 @@
 use super::*;
+use crate::client::chat_images::{self, DraftImage};
 use crate::codex_transcript::{ChatRole, CodexChat};
 use crossterm::event::{KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 
+mod images;
 mod question;
 use question::{OptionHit, Picker, PickerHit};
 
@@ -16,12 +18,21 @@ pub(super) struct ChatTarget {
 pub(super) struct ChatHit {
     pub(super) target: ChatTarget,
     rect: Rect,
+    supports_image_input: bool,
     max_scroll: usize,
     picker: Option<PickerHit>,
 }
 
+struct Pending {
+    id: u64,
+    text: String,
+    image_count: usize,
+}
+
 struct Draft {
-    pending: Option<String>,
+    pending: Option<Pending>,
+    images: Vec<DraftImage>,
+    previews: images::ImagePreviews,
     editor: TextEditor,
     // Zero follows new messages as they arrive.
     scroll_from_bottom: usize,
@@ -33,6 +44,8 @@ impl Default for Draft {
         Self {
             editor: TextEditor::multiline(),
             pending: None,
+            images: Vec::new(),
+            previews: Default::default(),
             scroll_from_bottom: 0,
             picker: None,
         }
@@ -76,7 +89,20 @@ fn panel_rect(pane: &crate::protocol::PaneSurfacePane, area: Rect) -> Option<Rec
     (chat.width >= 3 && chat.height >= 3).then_some(chat)
 }
 
-fn history<'a>(chat: &'a CodexChat, palette: &Palette) -> Paragraph<'a> {
+fn history<'a>(
+    chat: &'a CodexChat,
+    draft: &mut Draft,
+    width: u16,
+    palette: &Palette,
+) -> Paragraph<'a> {
+    draft.previews.prepare(
+        width,
+        palette.panel_bg,
+        chat.messages
+            .iter()
+            .flat_map(|message| &message.images)
+            .chain(draft.images.iter().map(|image| &image.preview)),
+    );
     let mut lines = Vec::new();
     let heading = Style::default()
         .fg(palette.subtext0)
@@ -91,7 +117,21 @@ fn history<'a>(chat: &'a CodexChat, palette: &Palette) -> Paragraph<'a> {
             ChatRole::Activity => "Live",
         };
         lines.push(Line::styled(label, heading));
-        lines.extend(message.text.split('\n').map(Line::raw));
+        if !message.text.is_empty() {
+            lines.extend(message.text.split('\n').map(Line::raw));
+        }
+        for image in &message.images {
+            lines.extend_from_slice(draft.previews.lines(image));
+        }
+    }
+    if !draft.images.is_empty() && draft.picker.is_none() {
+        let count = draft.images.len();
+        lines.push(Line::default());
+        lines.push(Line::styled(format!("待发送 · {count} 张图片"), heading));
+        for image in &draft.images {
+            lines.extend_from_slice(draft.previews.lines(&image.preview));
+        }
+        lines.push(Line::styled("输入为空时按退格移除末图", heading));
     }
     Paragraph::new(lines).wrap(Wrap { trim: false })
 }
@@ -163,7 +203,7 @@ pub(super) fn render(
         if picker.is_none() {
             draft.picker = None;
         }
-        let content = history(chat, palette);
+        let content = history(chat, draft, width, palette);
         let max_scroll = content
             .line_count(width)
             .saturating_sub(usize::from(body.height));
@@ -239,6 +279,7 @@ pub(super) fn render(
         hits.push(ChatHit {
             target,
             rect,
+            supports_image_input: chat.supports_image_input,
             max_scroll,
             picker,
         });
@@ -253,6 +294,61 @@ impl ClientShellState {
             && self.overlay.is_none()
             && self.popup_terminal_id.is_none()
             && !self.popup_pending
+    }
+
+    fn accepts_chat_image(&self) -> bool {
+        self.chat_input_active()
+            && self
+                .chat
+                .focused
+                .as_ref()
+                .and_then(|target| self.chat.drafts.get(target))
+                .is_some_and(|draft| draft.picker.is_none())
+    }
+
+    fn add_chat_image(&mut self, image: Result<DraftImage, String>) {
+        let Some(draft) = self
+            .chat
+            .focused
+            .as_ref()
+            .and_then(|target| self.chat.drafts.get_mut(target))
+        else {
+            return;
+        };
+        let result = image.and_then(|image| {
+            chat_images::check_add(&draft.images, std::slice::from_ref(&image))?;
+            draft.images.push(image);
+            draft.scroll_from_bottom = 0;
+            Ok(())
+        });
+        if let Err(reason) = result {
+            self.set_endpoint_error(reason);
+        }
+    }
+
+    pub(super) fn paste_chat_image(&mut self) -> bool {
+        if !self.accepts_chat_image() {
+            return false;
+        }
+        let Some(image) = crate::platform::read_clipboard_image() else {
+            return false;
+        };
+        self.add_chat_image(DraftImage::new(&image.bytes));
+        true
+    }
+
+    pub(crate) fn drop_chat_image(&mut self, text: &str) -> bool {
+        if !self.accepts_chat_image() {
+            return false;
+        }
+        let Some(path) = crate::client::clipboard_images::chat_image_path(text) else {
+            return false;
+        };
+        if matches!(path.try_exists(), Ok(false)) {
+            return false;
+        }
+        self.add_chat_image(DraftImage::from_path(&path));
+        true
     }
 
     pub(super) fn insert_chat_text(&mut self, text: &str) -> bool {
@@ -336,25 +432,51 @@ impl ClientShellState {
                 }
             }
         } else if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::empty() {
-            if key.kind == KeyEventKind::Press
-                && self.hits.chats.iter().any(|hit| hit.target == target)
+            if let Some(hit) = self
+                .hits
+                .chats
+                .iter()
+                .find(|hit| hit.target == target && key.kind == KeyEventKind::Press)
             {
                 if let Some(draft) = self.chat.drafts.get_mut(&target) {
-                    if draft.editor.len() > crate::protocol::MAX_CHAT_INPUT {
+                    if !draft.images.is_empty() && !hit.supports_image_input {
+                        self.set_endpoint_error("请升级 Atum 服务端后再发送图片。");
+                    } else if draft.editor.len() > crate::protocol::MAX_CHAT_INPUT {
                         self.set_endpoint_error("Message exceeds the 64 KiB limit.");
-                    } else if draft.pending.is_none() && !draft.editor.trim().is_empty() {
-                        outcome.requests.push(crate::protocol::codex_chat_submit(
-                            target.pane_id,
-                            target.binding,
-                            draft.editor.to_string(),
-                        ));
-                        draft.pending = Some(draft.editor.to_string());
+                    } else if draft.pending.is_none()
+                        && (!draft.editor.trim().is_empty() || !draft.images.is_empty())
+                    {
+                        let request = crate::protocol::CodexChatSubmit {
+                            pane_id: target.pane_id,
+                            binding: target.binding,
+                            text: draft.editor.to_string(),
+                            images: draft
+                                .images
+                                .iter()
+                                .map(|image| image.upload.clone())
+                                .collect(),
+                            request_id: crate::protocol::next_chat_request_id(),
+                            answer: None,
+                        };
+                        outcome.requests.push(request.to_message());
+                        draft.pending = Some(Pending {
+                            id: request.request_id,
+                            text: request.text,
+                            image_count: request.images.len(),
+                        });
                         draft.scroll_from_bottom = 0;
                     }
                 }
             }
         } else if let Some(draft) = self.chat.drafts.get_mut(&target) {
             match key.code {
+                KeyCode::Backspace if key.modifiers.is_empty() && draft.editor.is_empty() => {
+                    if key.kind == KeyEventKind::Press
+                        && draft.images.len() > draft.pending.as_ref().map_or(0, |p| p.image_count)
+                    {
+                        draft.images.pop();
+                    }
+                }
                 KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => {
                     draft.editor.insert("\n");
                 }
@@ -468,26 +590,31 @@ impl ClientShellState {
 
     pub(crate) fn codex_chat_submit_result(
         &mut self,
-        pane_id: &str,
-        binding: &str,
-        text: &str,
+        request: &crate::protocol::CodexChatSubmit,
         error: Option<&str>,
     ) -> bool {
         let target = ChatTarget {
-            pane_id: pane_id.to_owned(),
-            binding: binding.to_owned(),
+            pane_id: request.pane_id.clone(),
+            binding: request.binding.clone(),
         };
         let Some(draft) = self.chat.drafts.get_mut(&target) else {
             return false;
         };
-        if draft.pending.as_deref() != Some(text) {
+        let matched = draft.pending.as_ref().is_some_and(|p| {
+            p.id == request.request_id
+                || (request.request_id == 0 && p.image_count == 0 && p.text == request.text)
+        });
+        if !matched {
             return false;
         }
-        draft.pending = None;
+        let pending = draft.pending.take().expect("matched pending request");
         if let Some(reason) = error {
             self.set_endpoint_error(reason);
-        } else if draft.editor.as_str() == text {
-            draft.editor.clear();
+        } else {
+            draft.images.drain(..pending.image_count);
+            if draft.editor.as_str() == pending.text {
+                draft.editor.clear();
+            }
         }
         true
     }
@@ -631,6 +758,7 @@ impl ClientShellState {
                     binding: chat.binding.clone(),
                     rect: hit.rect,
                     provider: chat.provider,
+                    supports_image_input: chat.supports_image_input,
                     messages: chat.messages.clone(),
                     question: chat.question.clone(),
                 })

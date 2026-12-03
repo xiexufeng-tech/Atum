@@ -618,6 +618,17 @@ impl TerminalRuntime {
         self.0.answer_codex_question(binding, answer)
     }
 
+    pub(crate) fn chat_input_time(&self) -> Option<std::time::Instant> {
+        self.0.chat_input_time()
+    }
+
+    pub(crate) fn chat_attachment_editor(
+        &self,
+        provider: crate::codex_transcript::ChatProvider,
+    ) -> Option<String> {
+        self.0.chat_attachment_editor(provider)
+    }
+
     pub(crate) fn chat_composer_empty(
         &self,
         provider: crate::codex_transcript::ChatProvider,

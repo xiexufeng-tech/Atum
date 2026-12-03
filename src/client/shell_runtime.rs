@@ -806,7 +806,7 @@ pub(super) fn finish_client_shell_input(
         &mut state.detached_process_children,
         scheduled_activation,
     )?;
-    let frame = if dispatch_repaint {
+    let mut frame = if dispatch_repaint {
         state
             .shell
             .as_mut()
@@ -863,6 +863,36 @@ pub(super) fn finish_client_shell_input(
                     .map_err(ClientError::ConnectionLost)?;
             }
             continue;
+        }
+        if let ClientMessage::EndpointControl { kind, data } = &request {
+            if kind == crate::protocol::CODEX_CHAT_SUBMIT
+                || kind == crate::protocol::CHAT_IMAGE_SUBMIT
+            {
+                let delivery = if active_endpoint_online && pending_activation.is_none() {
+                    write_to_server(endpoints, &request).map_err(|error| error.to_string())
+                } else {
+                    Err("连接已切换或已断开。消息未发送。".to_owned())
+                };
+                if let Err(error) = delivery {
+                    if let (Some(shell), Ok(chat)) = (
+                        state.shell.as_mut(),
+                        serde_json::from_str::<crate::protocol::CodexChatSubmit>(data),
+                    ) {
+                        if let Some(answer) = &chat.answer {
+                            shell.codex_chat_answer_result(
+                                &chat.pane_id,
+                                &chat.binding,
+                                answer,
+                                Some(&error),
+                            );
+                        } else {
+                            shell.codex_chat_submit_result(&chat, Some(&error));
+                        }
+                        frame = shell.compose(state.reported_size.0, state.reported_size.1);
+                    }
+                }
+                continue;
+            }
         }
         if !active_endpoint_online {
             continue;

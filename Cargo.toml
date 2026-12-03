@@ -15,7 +15,7 @@ default-members = [".", "crates/ghostty-vt"]
 
 [dependencies]
 gpui = "=0.2.2"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 ghostty-vt = { path = "crates/ghostty-vt" }
 base64 = "0.22.1"
 bincode = { version = "2", features = ["serde"] }

@@ -157,6 +157,8 @@ impl Chat {
             binding: self.target.binding.clone(),
             text: String::new(),
             answer: Some(answer.clone()),
+            images: Vec::new(),
+            request_id: 0,
         };
         card.cursor = option;
         if self

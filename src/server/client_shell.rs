@@ -7,6 +7,7 @@ use crate::protocol::{self, FrameData};
 // endpoint snapshot. Keep the newest text even if a single reply exceeds its share.
 fn fit_chat_history(panes: &mut [protocol::ClientShellPane]) {
     const TEXT_BUDGET: usize = 96 * 1024;
+    const PREVIEW_BUDGET: usize = 640 * 1024;
     let count = panes
         .iter()
         .filter(|pane| {
@@ -22,7 +23,7 @@ fn fit_chat_history(panes: &mut [protocol::ClientShellPane]) {
         let mut remaining = TEXT_BUDGET / count;
         let mut keep = 0;
         for message in chat.messages.iter_mut().rev() {
-            remaining = remaining.saturating_sub(64); // role, quotes and delimiters
+            remaining = remaining.saturating_sub(64 + 64 * message.images.len());
             if remaining < "…".len() {
                 break;
             }
@@ -36,6 +37,7 @@ fn fit_chat_history(panes: &mut [protocol::ClientShellPane]) {
             remaining -= message.text.len();
         }
         chat.messages.drain(..chat.messages.len() - keep);
+        crate::codex_transcript::fit_previews(&mut chat.messages, PREVIEW_BUDGET / count);
     }
 }
 
@@ -189,13 +191,14 @@ pub(super) fn snapshot_with_completions(
                         {
                             "等待终端确认…".to_owned()
                         } else {
-                            (preview == TurnPreview::PlainReply)
+                            (preview == TurnPreview::PlainReply && !last.text.trim().is_empty())
                                 .then(|| runtime.chat_live_reply(chat.provider, &last.text))
                                 .flatten()
                                 .unwrap_or_else(|| format!("{} 正在处理…", chat.provider.label()))
                         };
                         chat.messages.push(ChatMessage {
                             role: ChatRole::Activity,
+                            images: Vec::new(),
                             text,
                         });
                     }
@@ -697,6 +700,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn multi_pane_image_history_fits_one_frame_and_keeps_captions() {
+        use crate::codex_transcript::{ChatImage, ChatMessage, ChatRole};
+        let mut panes: Vec<protocol::ClientShellPane> = (0..4).map(|n| {
+            let messages: Vec<_> = (0..12).map(|i| ChatMessage {
+                role: ChatRole::Assistant,
+                text: format!("图 {i}"),
+                images: vec![ChatImage { width: 200, height: 200, png_base64: "A".repeat(64 * 1024) }],
+            }).collect();
+            serde_json::from_value(serde_json::json!({
+                "pane_id":format!("w1:p{n}"),"workspace_id":"w1","tab_id":"w1:t1","focused":n == 0,
+                "right_click_passthrough":false, "codex_chat":{"binding":n.to_string(),"messages":messages}
+            })).unwrap()
+        }).collect();
+        fit_chat_history(&mut panes);
+        assert!(serde_json::to_vec(&panes).unwrap().len() < crate::protocol::MAX_FRAME_SIZE);
+        for chat in panes.into_iter().map(|p| p.codex_chat.unwrap()) {
+            assert!(!chat.supports_image_input);
+            assert_eq!(chat.messages.len(), 12);
+            assert_eq!(chat.messages[0].text, "图 0");
+            assert!(chat.messages[0].images[0].png_base64.is_empty());
+            assert!(!chat.messages[11].images[0].png_base64.is_empty());
+        }
+    }
+
+    #[test]
     fn several_long_codex_replies_keep_the_latest_utf8_text_in_every_visible_chat() {
         use crate::codex_transcript::{ChatMessage, ChatRole, CodexChat};
         let reply = format!("{}末尾", "内容".repeat(18000));
@@ -711,16 +739,19 @@ mod tests {
                 focused: false,
                 right_click_passthrough: false,
                 codex_chat: Some(CodexChat {
+                    supports_image_input: true,
                     provider: Default::default(),
                     binding: n.to_string(),
                     question: None,
                     messages: vec![
                         ChatMessage {
                             role: ChatRole::User,
+                            images: Vec::new(),
                             text: "earlier turn".into(),
                         },
                         ChatMessage {
                             role: ChatRole::Assistant,
+                            images: Vec::new(),
                             text: reply.clone(),
                         },
                     ],

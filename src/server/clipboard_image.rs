@@ -71,7 +71,7 @@ fn sanitize_extension(extension: &str) -> &'static str {
     }
 }
 
-fn staging_dir() -> PathBuf {
+pub(crate) fn staging_dir() -> PathBuf {
     #[cfg(unix)]
     let user_id = unsafe { libc::geteuid() };
     #[cfg(windows)]

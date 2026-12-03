@@ -1,11 +1,14 @@
 //! Project the visible conversation for the foreground CLI in each pane.
 mod claude;
+mod images;
+pub(crate) use images::ChatImage;
 mod jsonl;
 use jsonl::Jsonl;
 mod daemon;
 mod files;
 mod resume;
 mod rollout;
+pub(crate) use rollout::fit_previews;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -59,6 +62,8 @@ pub(crate) enum ChatRole {
 pub(crate) struct ChatMessage {
     pub(crate) role: ChatRole,
     pub(crate) text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) images: Vec<ChatImage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +92,8 @@ pub(crate) struct ChatQuestion {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CodexChat {
+    #[serde(default)]
+    pub(crate) supports_image_input: bool,
     #[serde(default)]
     pub(crate) provider: ChatProvider,
     pub(crate) binding: String,
@@ -272,6 +279,7 @@ impl Monitor {
                 question_page: QuestionPage::default(),
                 question_cursor: None,
                 chat: CodexChat {
+                    supports_image_input: true,
                     provider,
                     binding,
                     messages: Vec::new(),
@@ -445,7 +453,7 @@ async fn follow(
     let mut projected_revision = 0;
     let mut log = daemon::ClientLog::new(explicit_resume(shell, process.pid));
     let mut observed_switches = 0;
-    let mut reader = rollout::Reader::default();
+    let mut reader = rollout::Reader::new(crate::platform::process_cwd(process.pid));
     loop {
         let Some(state_owner) = owner.upgrade() else {
             break;
@@ -636,6 +644,7 @@ mod tests {
         monitor.0.lock().unwrap().live = Some(Live {
             process: Process { pid: 1, started: 1 },
             chat: CodexChat {
+                supports_image_input: true,
                 provider: ChatProvider::Codex,
                 binding: "current".into(),
                 messages: Vec::new(),

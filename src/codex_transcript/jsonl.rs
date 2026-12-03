@@ -59,7 +59,13 @@ impl Jsonl {
                             changed |= apply(Some(&event));
                         }
                     }
-                    self.partial.clear();
+                    // A large attachment is exceptional. Release its backing buffer
+                    // after the line instead of retaining it for the pane lifetime.
+                    if self.partial.capacity() > MAX_BATCH as usize {
+                        self.partial = Vec::new();
+                    } else {
+                        self.partial.clear();
+                    }
                     self.skipping_line = false;
                 }
             }

@@ -188,6 +188,16 @@ pub(super) fn image_path_from_terminal_drop(
     image_path_from_drop_text(&text, is_remote_client)
 }
 
+pub(super) fn chat_image_path(text: &str) -> Option<PathBuf> {
+    let text = strip_matching_path_quotes(normalized_terminal_drop_text(text.trim_end())?);
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    #[cfg(unix)]
+    let text = unescape_terminal_drop_path(text);
+    image_path_from_drop_text(text.as_ref(), true).map(|(path, _)| path)
+}
+
 fn normalized_terminal_drop_text(text: &str) -> Option<&str> {
     let text = text.trim_end_matches(['\r', '\n']);
     (!text.is_empty() && !text.contains(['\r', '\n'])).then_some(text)
