@@ -818,6 +818,50 @@ fn letta_first_arg_after_backend_selection(args: &[String]) -> Option<&str> {
     None
 }
 
+/// Only an interactive agy process can receive messages from a Chat view.
+pub(crate) fn is_interactive_antigravity_process(
+    process: &crate::platform::ForegroundProcess,
+) -> bool {
+    let Some((program, args)) = process.argv.as_deref().and_then(|argv| argv.split_first()) else {
+        return false;
+    };
+    if identify_agent(program) != Some(Agent::Antigravity) {
+        return false;
+    }
+
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next().is_none();
+        }
+        // agy uses Go flags, which accept either one or two leading dashes.
+        let Some(flag) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+            // Positional arguments select subcommands such as acp and conversations.
+            return false;
+        };
+        let (name, value) = flag
+            .split_once('=')
+            .map_or((flag, None), |(k, v)| (k, Some(v)));
+        match name {
+            "add-dir" | "agent" | "conversation" | "effort" | "i" | "log-file" | "mode"
+            | "model" | "project" | "prompt-interactive" | "r" | "resume" | "settings" => {
+                if value.is_none() && args.next().is_none() {
+                    return false;
+                }
+            }
+            "c"
+            | "continue"
+            | "dangerously-skip-permissions"
+            | "new-project"
+            | "remote-agent"
+            | "remote-control"
+            | "sandbox" => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn is_interactive_letta_process(process: &crate::platform::ForegroundProcess) -> bool {
     let parsed_cmdline;
     let argv = if let Some(argv) = process.argv.as_deref() {
@@ -1782,6 +1826,37 @@ mod tests {
             identify_agent_in_job(&job),
             Some((Agent::Mastracode, "mastracode".to_string()))
         );
+    }
+
+    #[test]
+    fn antigravity_chat_requires_interactive_argv() {
+        for args in [
+            vec!["/opt/agy"],
+            vec!["agy", "--project", "models", "-c"],
+            vec!["agy", "-model=fast", "--resume", "session"],
+            vec!["agy.exe", "-i", "--print"],
+            vec!["agy", "--settings", r#"{"model":"fast"}"#, "--"],
+        ] {
+            assert!(
+                is_interactive_antigravity_process(&foreground_process(1, "agy", &args)),
+                "{args:?}"
+            );
+        }
+        for args in [
+            vec!["agy", "acp"],
+            vec!["agy", "--model=fast", "conversations", "list"],
+            vec!["agy", "--print=hello"],
+            vec!["agy", "-prompt", "hello"],
+            vec!["agy", "-p", "hello"],
+            vec!["agy", "--help"],
+            vec!["agy", "--resume"],
+            vec!["zsh", "-c", "agy"],
+        ] {
+            assert!(
+                !is_interactive_antigravity_process(&foreground_process(1, "agy", &args)),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

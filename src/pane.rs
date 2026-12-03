@@ -25,9 +25,11 @@ use crate::pty::actor::{PtyIoActor, PtyIoActorConfig, PtyIoActorHandle, PtyReadR
 use crate::render_signal::RenderSignal;
 
 mod agent_detection;
+pub(crate) mod agy_question;
 mod background_agent;
 mod claude_question;
 mod codex_composer;
+pub(crate) use codex_composer::AttachmentEditor;
 mod codex_live;
 mod codex_question;
 pub(crate) use claude_question::row_matches as claude_option_row_matches;
@@ -811,7 +813,10 @@ struct ProcessProbeResult {
 impl ProcessProbeResult {
     fn chat_process(&self, shell: u32) -> Option<(crate::codex_transcript::ChatProvider, u32)> {
         // An inherited ATUM_AGENT hint alone cannot authorize chat input.
-        if !matches!(self.agent, Some(Agent::Codex | Agent::Claude)) {
+        if !matches!(
+            self.agent,
+            Some(Agent::Codex | Agent::Claude | Agent::Antigravity)
+        ) {
             return None;
         }
         crate::codex_transcript::foreground_chat(shell)

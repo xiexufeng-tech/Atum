@@ -44,6 +44,7 @@ mod terminal_setup;
 mod timer;
 mod transport;
 
+const CHAT_IMAGES_UNSUPPORTED: &str = "当前会话不支持发送图片。请移除图片后再发送文字。";
 const CHAT_THINKING_INTERVAL: Duration = Duration::from_millis(400);
 // Reserve all three dot positions even when the terminal wraps a narrow panel.
 const CHAT_THINKING_FRAMES: [&str; 3] =

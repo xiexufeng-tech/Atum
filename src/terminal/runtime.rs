@@ -597,6 +597,7 @@ impl TerminalRuntime {
     ) -> Option<String> {
         match provider {
             crate::codex_transcript::ChatProvider::Claude => self.0.claude_live_reply(question),
+            crate::codex_transcript::ChatProvider::Antigravity => None,
             crate::codex_transcript::ChatProvider::Codex => self.0.codex_live_reply(question),
         }
     }
@@ -625,7 +626,7 @@ impl TerminalRuntime {
     pub(crate) fn chat_attachment_editor(
         &self,
         provider: crate::codex_transcript::ChatProvider,
-    ) -> Option<String> {
+    ) -> Option<crate::pane::AttachmentEditor> {
         self.0.chat_attachment_editor(provider)
     }
 

@@ -1,10 +1,10 @@
 id = "agy"
-version = "2026.10.05.1"
+version = "2026.12.03.1"
 min_engine_version = 1
-updated_at = "2026-10-05T00:00:00Z"
+updated_at = "2026-12-03T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
 
-# Evidence: Antigravity CLI 1.2.17 live pane reads, plus reporter captures
+# Evidence: Antigravity CLI 1.5.22 and 1.2.17 live panes, plus captures
 # from 1.1.28 through 1.2.16.
 #
 # Dialogs replace the prompt box and end with a key-hint row directly above
@@ -49,6 +49,18 @@ priority = 280
 region = "bottom_non_empty_lines(8)"
 visible_blocker = true
 contains = ["do you trust the contents of this project?", "yes, i trust this folder", "enter confirm"]
+
+# First-run pages require interaction before the conversation prompt appears.
+[[rules]]
+id = "onboarding_prompt"
+state = "blocked"
+priority = 280
+region = "bottom_non_empty_lines(3)"
+visible_blocker = true
+any = [
+  { contains = ["[next]"], line_regex = ['(?i)^\s*↑/↓ Navigate · enter Confirm'] },
+  { contains = ["[previous]", "[done]"], line_regex = ['(?i)^\s*↑/↓ Navigate · enter (?:Confirm|Toggle)'] },
+]
 
 # Pre-1.1.28 permission dialog.
 [[rules]]

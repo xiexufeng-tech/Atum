@@ -353,7 +353,7 @@ impl Chat {
             return;
         }
         if !self.attachments.images.is_empty() && !self.supports_image_input {
-            self.error = Some("当前会话后台不支持图片。请升级 Atum 后台后再发送。".into());
+            self.error = Some(crate::client::CHAT_IMAGES_UNSUPPORTED.into());
             cx.notify();
             return;
         }
@@ -815,9 +815,10 @@ impl Render for Chat {
                             .border_t_1()
                             .border_color(rgb(0x444444))
                             .bg(rgb(0x282828))
-                            .when(self.question.is_none(), |composer| {
-                                composer.child(self.attach_button(cx))
-                            })
+                            .when(
+                                self.question.is_none() && self.supports_image_input,
+                                |composer| composer.child(self.attach_button(cx)),
+                            )
                             .child(self.editor(window, cx))
                             .child(send),
                     )

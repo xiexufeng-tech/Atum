@@ -11,6 +11,9 @@ pub(super) struct Jsonl {
     pub(super) offset: u64,
     partial: Vec<u8>,
     skipping_line: bool,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+    modified: Option<std::time::SystemTime>,
 }
 
 impl Jsonl {
@@ -18,26 +21,41 @@ impl Jsonl {
         !self.skipping_line && self.partial.is_empty()
     }
 
-    // None tells the projection to reset after a truncation.
+    // None tells the projection to reset when the provider rewrites its transcript.
     pub(super) fn read(
         &mut self,
         path: &Path,
         mut apply: impl FnMut(Option<&Value>) -> bool,
     ) -> std::io::Result<(bool, bool)> {
         let mut file = File::open(path)?;
-        let length = file.metadata()?.len();
-        let truncated = length < self.offset;
-        if truncated {
+        let meta = file.metadata()?;
+        let length = meta.len();
+        let modified = meta.modified().ok();
+        let mut rewritten = length < self.offset
+            || (self.offset != 0 && length == self.offset && self.modified != modified);
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let identity = (meta.dev(), meta.ino());
+            rewritten |= self.identity.is_some_and(|old| old != identity);
+            identity
+        };
+        if rewritten {
             *self = Self::default();
             apply(None);
         }
+        self.modified = modified;
+        #[cfg(unix)]
+        {
+            self.identity = Some(identity);
+        }
         if length == self.offset {
-            return Ok((truncated, false));
+            return Ok((rewritten, false));
         }
         file.seek(SeekFrom::Start(self.offset))?;
         let mut input = file.take(MAX_BATCH);
         let mut buf = [0; 16384];
-        let mut changed = truncated;
+        let mut changed = rewritten;
         loop {
             let n = input.read(&mut buf)?;
             if n == 0 {

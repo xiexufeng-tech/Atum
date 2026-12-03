@@ -3,7 +3,7 @@
 # managed by atum; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # ATUM_INTEGRATION_ID=antigravity_cli
-# ATUM_INTEGRATION_VERSION=4
+# ATUM_INTEGRATION_VERSION=5
 
 # Session-only: this hook reports the Antigravity conversation so Atum can
 # resume the pane. Lifecycle state comes from Atum's screen detection.

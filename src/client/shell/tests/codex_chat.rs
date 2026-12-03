@@ -197,6 +197,29 @@ fn submit_request(state: &mut ClientShellState) -> crate::protocol::CodexChatSub
     serde_json::from_str(data).unwrap()
 }
 
+#[test]
+fn antigravity_chat_renders_and_submits_to_its_own_binding() {
+    let mut state = state();
+    let mut snapshot = projected();
+    let chat = snapshot.panes[0].codex_chat.as_mut().unwrap();
+    chat.provider = crate::codex_transcript::ChatProvider::Antigravity;
+    chat.binding = "agy:session-a".into();
+    state.set_snapshot(Box::new(snapshot));
+    let frame = frame_rows(&state.compose(106, 20).unwrap()).join("\n");
+    assert!(frame.contains("Antigravity Chat"));
+    let panel = state.desktop_chat_panels(106, 20).remove(0);
+    assert_eq!(panel.provider.label(), "Antigravity");
+    assert_eq!(panel.binding, "agy:session-a");
+    assert_eq!(panel.messages.last().unwrap().text, "Message-19");
+
+    key(&mut state, KeyCode::F(6));
+    state.handle_raw_events(vec![RawInputEvent::Paste("你好".into())]);
+    let request = submit_request(&mut state);
+    assert_eq!(request.binding, "agy:session-a");
+    assert_eq!(request.text, "你好");
+    assert!(state.codex_chat_submit_result(&request, None));
+}
+
 fn red_png() -> Vec<u8> {
     let mut bytes = std::io::Cursor::new(Vec::new());
     image::RgbImage::from_pixel(8, 4, image::Rgb([255, 0, 0]))
@@ -332,7 +355,10 @@ fn old_server_blocks_attachment_submission_but_keeps_the_draft() {
     std::fs::write(&path, red_png()).unwrap();
     assert!(state.drop_chat_image(path.to_str().unwrap()));
     assert!(key(&mut state, KeyCode::Enter).requests.is_empty());
-    assert!(state.endpoint_error.as_deref().unwrap().contains("升级"));
+    assert_eq!(
+        state.endpoint_error.as_deref(),
+        Some(crate::client::CHAT_IMAGES_UNSUPPORTED)
+    );
 
     snapshot.panes[0]
         .codex_chat

@@ -80,6 +80,12 @@ impl HeadlessServer {
         }
         let runtime = self.chat_target(client_id, request)?;
         self.check_chat_composer(request, runtime)?;
+        // agy leaves staged media in its editor when Enter is pressed without text.
+        if ChatProvider::from_binding(&request.binding) == ChatProvider::Antigravity
+            && request.text.trim().is_empty()
+        {
+            return Err("agy 发送图片时需要文字。请在 Chat 中补充说明后再发送。".into());
+        }
         let paths = stage_uploads(client_id, &std::mem::take(&mut request.images))?;
         // Codex can read a staged file after the client disconnects. The shared
         // staging directory expires old files independently of client lifetime.
@@ -148,7 +154,13 @@ impl HeadlessServer {
             let Some(editor) = runtime.chat_attachment_editor(provider) else {
                 return Ok(false);
             };
-            if !only_image_markers(&editor, pending.pasted) {
+            let confirmed = match &editor {
+                crate::pane::AttachmentEditor::Text(text) => {
+                    only_image_markers(text, pending.pasted)
+                }
+                crate::pane::AttachmentEditor::MediaCount(count) => *count == pending.pasted,
+            };
+            if !confirmed {
                 // Codex's provisional startup editor explicitly treats paths as text.
                 // Remove only our unchanged path before replaying it to the real editor.
                 if provider == ChatProvider::Codex
@@ -157,7 +169,7 @@ impl HeadlessServer {
                         .input_time
                         .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
                     && pending.paths[0].to_str().is_some_and(|s| {
-                        s.chars().filter(|c| !c.is_whitespace()).eq(editor.chars())
+                        matches!(&editor, crate::pane::AttachmentEditor::Text(text) if s.chars().filter(|c| !c.is_whitespace()).eq(text.chars()))
                     })
                 {
                     runtime

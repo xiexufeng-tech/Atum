@@ -265,21 +265,15 @@ const ANTIGRAVITY_CLI_HOOK_ASSET: &str =
     include_str!("assets/antigravity_cli/atum-agent-state.ps1");
 #[cfg(not(windows))]
 const ANTIGRAVITY_CLI_HOOK_ASSET: &str = include_str!("assets/antigravity_cli/atum-agent-state.sh");
-const ANTIGRAVITY_CLI_INTEGRATION_VERSION: u32 = 4;
+const ANTIGRAVITY_CLI_INTEGRATION_VERSION: u32 = 5;
 /// Antigravity CLI keys `hooks.json` by hook name, so every Atum entry lives
 /// under one Atum-owned block that install rewrites and uninstall removes.
 const ANTIGRAVITY_CLI_HOOK_BLOCK_NAME: &str = "atum";
 const ANTIGRAVITY_CLI_HOOK_TIMEOUT_SEC: u64 = 10;
-/// `(event, reported action)`. Session-only: `PreInvocation` is the only event
-/// we need because it carries `conversationId`. The others cannot express
-/// lifecycle safely — Antigravity CLI has no blocked event, `PostInvocation` is
-/// skipped on interruption, and `Stop` is end-of-turn rather than process exit.
-/// Screen detection owns agent state instead.
-///
-/// `PreInvocation` takes a flat handler list; only the `PreToolUse`/`PostToolUse`
-/// events accept a `matcher`/`hooks` wrapper, and sending one here would
-/// invalidate the whole file.
-const ANTIGRAVITY_CLI_HOOK_EVENTS: [(&str, &str); 1] = [("PreInvocation", "session")];
+/// SessionStart captures new conversations; PreInvocation also captures resumed ones.
+/// These events take flat handler lists. Lifecycle state comes from the terminal.
+const ANTIGRAVITY_CLI_HOOK_EVENTS: [(&str, &str); 2] =
+    [("SessionStart", "session"), ("PreInvocation", "session")];
 const INTEGRATION_VERSION_MARKER: &str = "ATUM_INTEGRATION_VERSION=";
 const MASTRACODE_HOOK_INSTALL_NAME: &str = if cfg!(windows) {
     "atum-agent-state.ps1"

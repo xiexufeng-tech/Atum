@@ -168,6 +168,9 @@ impl PaneRuntime {
         questions: &[ChatQuestion],
     ) -> Option<ChatQuestion> {
         match provider {
+            crate::codex_transcript::ChatProvider::Antigravity => {
+                self.agy_picker(questions).map(|p| p.question)
+            }
             crate::codex_transcript::ChatProvider::Codex => self.codex_question(questions),
             crate::codex_transcript::ChatProvider::Claude => {
                 self.claude_picker(questions).map(|p| p.question)
@@ -192,6 +195,11 @@ impl PaneRuntime {
         }
         let (chat, _, questions) = self.codex_chat.snapshot().ok_or_else(stale)?;
         let (question, bytes) = match chat.provider {
+            crate::codex_transcript::ChatProvider::Antigravity => {
+                let picker = self.agy_picker(&questions).ok_or_else(stale)?;
+                let bytes = picker.answer_bytes(answer).ok_or_else(stale)?;
+                (picker.question, bytes)
+            }
             crate::codex_transcript::ChatProvider::Claude => {
                 let picker = self.claude_picker(&questions).ok_or_else(stale)?;
                 let bytes = picker.answer_bytes(answer).ok_or_else(stale)?;

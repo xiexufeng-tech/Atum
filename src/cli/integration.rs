@@ -146,20 +146,14 @@ fn parse_integration_target(
     args: &[String],
     action: &str,
 ) -> std::io::Result<Option<IntegrationCommandTarget>> {
-    let Some(target) = args.first().map(|arg| arg.as_str()) else {
+    let [target] = args else {
         eprintln!(
-            "usage: atum integration {action} <pi|omp|claude|codex|copilot|devin|droid|kimi|opencode|kilo|hermes|qodercli|qwen|letta|cursor|mastracode|grok>"
+            "usage: atum integration {action} <pi|omp|claude|codex|copilot|devin|droid|kimi|opencode|kilo|hermes|qodercli|qwen|letta|cursor|mastracode|antigravity-cli|grok>"
         );
         return Ok(None);
     };
-    if args.len() != 1 {
-        eprintln!(
-            "usage: atum integration {action} <pi|omp|claude|codex|copilot|devin|droid|kimi|opencode|kilo|hermes|qodercli|qwen|letta|cursor|mastracode|grok>"
-        );
-        return Ok(None);
-    }
 
-    let parsed = match target {
+    let parsed = match target.as_str() {
         "pi" => IntegrationCommandTarget::Builtin(IntegrationTarget::Pi),
         "omp" => IntegrationCommandTarget::Builtin(IntegrationTarget::Omp),
         "claude" => IntegrationCommandTarget::Builtin(IntegrationTarget::Claude),
@@ -176,7 +170,7 @@ fn parse_integration_target(
         "letta" => IntegrationCommandTarget::Letta,
         "cursor" => IntegrationCommandTarget::Builtin(IntegrationTarget::Cursor),
         "mastracode" => IntegrationCommandTarget::Builtin(IntegrationTarget::Mastracode),
-        "antigravity-cli" | "antigravity_cli" => {
+        "agy" | "antigravity-cli" | "antigravity_cli" => {
             IntegrationCommandTarget::Builtin(IntegrationTarget::AntigravityCli)
         }
         "grok" => IntegrationCommandTarget::Builtin(IntegrationTarget::Grok),

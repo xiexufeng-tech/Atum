@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Antigravity CLI（`agy`）支持双栏 Chat。可以在当前窗格收发文字和图片，查看回复和思考状态。
 - Codex 和 Claude Code 的 Chat 支持发送图片。桌面和终端均可预览待发附件、已发送的图片和智能体返回的图片。
 - Claude Code 窗格支持双栏对话。可在终端或 Chat 回答 `AskUserQuestion`，包括单选、多选和自定义答案。
 - Codex 提问时，终端和 Chat 同步显示选项。可从任意一侧作答，答案会返回发起提问的 Codex 会话。

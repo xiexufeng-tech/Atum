@@ -26,12 +26,20 @@ pub(super) fn waiting_for_startup(screen: &str) -> bool {
     })
 }
 
+pub(crate) enum AttachmentEditor {
+    Text(String),
+    MediaCount(usize),
+}
+
 impl PaneRuntime {
     pub(crate) fn chat_input_time(&self) -> Option<std::time::Instant> {
         self.last_composer_input.get().map(|input| input.queued)
     }
 
-    pub(crate) fn chat_attachment_editor(&self, provider: ChatProvider) -> Option<String> {
+    pub(crate) fn chat_attachment_editor(
+        &self,
+        provider: ChatProvider,
+    ) -> Option<AttachmentEditor> {
         let _guard = self.content_write_lock.lock().ok()?;
         let seq = self.content_seq();
         if !seq.is_multiple_of(2)
@@ -42,8 +50,12 @@ impl PaneRuntime {
         {
             return None;
         }
-        let core = self.terminal.ghostty.core.lock().ok()?;
-        attachment_editor_at_cursor(&core.terminal, provider)
+        let mut core = self.terminal.ghostty.core.lock().ok()?;
+        if provider == ChatProvider::Antigravity {
+            let (terminal, render) = composer_frame(&mut core)?;
+            return agy_attachment_count(terminal, render).map(AttachmentEditor::MediaCount);
+        }
+        attachment_editor_at_cursor(&core.terminal, provider).map(AttachmentEditor::Text)
     }
 
     pub(crate) fn chat_composer_empty(&self, provider: ChatProvider) -> bool {
@@ -63,27 +75,84 @@ impl PaneRuntime {
         let Ok(mut core) = self.terminal.ghostty.core.lock() else {
             return false;
         };
-        let GhosttyPaneCore {
-            render_state,
-            terminal,
-            ..
-        } = &mut *core;
-        if !terminal
-            .mode_get(crate::ghostty::MODE_BRACKETED_PASTE)
-            .unwrap_or(false)
-            || terminal
-                .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
-                .unwrap_or(true)
-            || render_state.update(terminal).is_err()
-        {
+        let Some((terminal, render_state)) = composer_frame(&mut core) else {
             return false;
-        }
+        };
         match provider {
             ChatProvider::Codex => empty_composer(render_state),
             ChatProvider::Claude => empty_claude_composer(render_state),
+            ChatProvider::Antigravity => {
+                agy_attachment_count(terminal, render_state).map(|n| n == 0)
+            }
         }
         .unwrap_or(false)
     }
+}
+
+fn composer_frame(core: &mut GhosttyPaneCore) -> Option<(&crate::ghostty::Terminal, &RenderState)> {
+    let terminal = &core.terminal;
+    if !terminal
+        .mode_get(crate::ghostty::MODE_BRACKETED_PASTE)
+        .ok()?
+        || terminal
+            .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+            .ok()?
+    {
+        return None;
+    }
+    core.render_state.update(terminal).ok()?;
+    Some((terminal, &core.render_state))
+}
+
+// agy renders its attachment list immediately above the top rule. Its composer
+// stays visible during generation, so also require the idle shortcut footer.
+fn agy_attachment_count(
+    terminal: &crate::ghostty::Terminal,
+    render: &RenderState,
+) -> Option<usize> {
+    use super::codex_question::Row;
+    let cursor = render.cursor().ok()?;
+    let pos = cursor.viewport?;
+    if !cursor.visible || pos.wide_tail || pos.x != 2 {
+        return None;
+    }
+    let y = terminal.scrollback_rows().ok()? + usize::from(pos.y);
+    let width = usize::from(terminal.cols().ok()?);
+    let prompt = Row::read(terminal, y)?;
+    let rule = |row: Row| row.text.chars().eq(std::iter::repeat_n('─', width));
+    if prompt.indent != Some(0)
+        || prompt.text != ">"
+        || !rule(Row::read(terminal, y.checked_sub(1)?)?)
+        || !rule(Row::read(terminal, y + 1)?)
+        || !Row::read(terminal, y + 2)?
+            .text
+            .starts_with("? for shortcuts")
+    {
+        return None;
+    }
+    let Some(mut index) = y.checked_sub(2) else {
+        return Some(0);
+    };
+    let mut row = Row::read(terminal, index)?;
+    if row.text == "(ctrl+o to collapse)" {
+        // Expanded lists have one numbered row per attachment.
+        for _ in 0..=crate::protocol::MAX_CHAT_IMAGES {
+            index = index.checked_sub(1)?;
+            row = Row::read(terminal, index)?;
+            if row.text.starts_with("▾ 📎 ") {
+                break;
+            }
+        }
+        let count = row
+            .text
+            .strip_prefix("▾ 📎 ")?
+            .strip_suffix(" Media(s) attached")?;
+        return count.parse().ok();
+    }
+    if let Some(summary) = row.text.strip_prefix("▸ 📎 ") {
+        return summary.split_once(" media attached")?.0.parse().ok();
+    }
+    Some(0)
 }
 
 // Both CLIs resolve a pasted path asynchronously. Only submit when the live
@@ -106,6 +175,7 @@ fn attachment_editor_at_cursor(
     let prompt = match provider {
         ChatProvider::Codex => '›',
         ChatProvider::Claude => '❯',
+        ChatProvider::Antigravity => return None,
     };
     let mut parts = Vec::new();
     for row_y in (y.saturating_sub(12)..=y).rev() {
@@ -302,6 +372,32 @@ mod tests {
         let pending = "› hello\n\n  Waiting for startup  · esc cancel\n\n";
         assert!(waiting_for_startup(pending));
         assert!(!waiting_for_startup(&format!("{pending}› next")));
+    }
+
+    #[tokio::test]
+    async fn agy_chat_only_submits_the_idle_composer_and_its_own_media() {
+        let width = 72;
+        let rule = "─".repeat(width);
+        for (above, prompt, footer, expected) in [
+            ("", ">", "? for shortcuts", Some(0)),
+            ("", "> local draft", "? for shortcuts", None),
+            ("", ">\r\n  new line", "? for shortcuts", None),
+            ("", ">", "esc to cancel", None),
+            ("", "> 1. Yes", "↑/↓ Navigate · enter Confirm", None),
+            ("  ▸ 📎 1 media attached (file, 70 B, image/png)", ">", "? for shortcuts", Some(1)),
+            ("  ▸ 📎 2 media attached  (ctrl+o to expand)", ">", "? for shortcuts", Some(2)),
+            ("  ▾ 📎 1 Media(s) attached\r\n    1. file · 70 B · image/png\r\n  (ctrl+o to collapse)", ">", "? for shortcuts", Some(1)),
+        ] {
+            let prompt_line = above.lines().count().max(1) + 2;
+            let frame = format!("\x1b[?2004h{above}\r\n{rule}\r\n{prompt}\r\n{rule}\r\n{footer}\x1b[{prompt_line};3H");
+            let pane = PaneRuntime::test_with_screen_bytes(width as u16, 12, frame.as_bytes());
+            assert_eq!(pane.chat_composer_empty(ChatProvider::Antigravity), expected == Some(0));
+            let observed = match pane.chat_attachment_editor(ChatProvider::Antigravity) {
+                Some(AttachmentEditor::MediaCount(n)) => Some(n),
+                _ => None,
+            };
+            assert_eq!(observed, expected, "{above:?}, {prompt:?}, {footer:?}");
+        }
     }
 
     #[tokio::test]

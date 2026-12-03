@@ -121,12 +121,16 @@ pub(super) fn native_option_rect(
         text.push_str(&cell.symbol);
         x += unicode_width::UnicodeWidthStr::width(cell.symbol.as_str()).max(1);
     }
-    if provider == ChatProvider::Claude {
-        return crate::pane::claude_option_row_matches(&text, index, option).then_some(rect);
-    }
-    let text = text.trim_start().trim_start_matches('›').trim_start();
-    let text = text.strip_prefix(&format!("{}.", index + 1))?.trim();
-    crate::pane::codex_option_label_matches(text, &option.label).then_some(rect)
+    let matches = match provider {
+        ChatProvider::Claude => crate::pane::claude_option_row_matches(&text, index, option),
+        ChatProvider::Codex => {
+            let text = text.trim_start().trim_start_matches('›').trim_start();
+            let text = text.strip_prefix(&format!("{}.", index + 1))?.trim();
+            crate::pane::codex_option_label_matches(text, &option.label)
+        }
+        ChatProvider::Antigravity => crate::pane::agy_question::row_matches(&text, index, option),
+    };
+    matches.then_some(rect)
 }
 
 pub(super) fn render(

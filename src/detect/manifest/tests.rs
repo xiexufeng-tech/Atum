@@ -678,6 +678,23 @@ fn screen_regions_extract_structure_without_classifying_agent_state() {
 }
 
 #[test]
+fn antigravity_onboarding_is_blocked_only_while_its_controls_are_visible() {
+    with_manifest_dirs("agy-onboarding", || {
+        for controls in [
+            "[Next]\n  ↑/↓ Navigate · enter Confirm         Gemini 3.1 Pro · low",
+            "[Previous]    [Done]\n  ↑/↓ Navigate · enter Toggle         Gemini 3.1 Pro · low",
+        ] {
+            let result = explain(Agent::Antigravity, controls);
+            assert_eq!(result.state, AgentState::Blocked);
+            assert!(result.visible_blocker);
+
+            let prompt = format!("{controls}\n──────────\n>\n──────────\n? for shortcuts");
+            assert_eq!(explain(Agent::Antigravity, &prompt).state, AgentState::Idle);
+        }
+    });
+}
+
+#[test]
 fn all_bundled_manifests_parse_and_validate() {
     for agent in Agent::SCREEN_MANIFEST_AGENTS {
         assert!(

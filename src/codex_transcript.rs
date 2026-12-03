@@ -1,4 +1,6 @@
 //! Project the visible conversation for the foreground CLI in each pane.
+mod antigravity;
+pub(crate) use antigravity::antigravity_presence_id;
 mod claude;
 mod images;
 pub(crate) use images::ChatImage;
@@ -25,12 +27,15 @@ pub(crate) enum ChatProvider {
     #[default]
     Codex,
     Claude,
+    Antigravity,
 }
 
 impl ChatProvider {
     pub(crate) fn from_binding(binding: &str) -> Self {
         if binding.starts_with("claude:") {
             Self::Claude
+        } else if binding.starts_with("agy:") {
+            Self::Antigravity
         } else {
             Self::Codex
         }
@@ -40,6 +45,7 @@ impl ChatProvider {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -47,6 +53,7 @@ impl ChatProvider {
         match self {
             Self::Codex => id,
             Self::Claude => format!("claude:{id}"),
+            Self::Antigravity => format!("agy:{id}"),
         }
     }
 }
@@ -184,6 +191,7 @@ struct Live {
     ready: bool,
     daemon_cursor: Option<(PathBuf, u64)>,
     claude_source: Option<claude::Source>,
+    agy_source: Option<antigravity::Source>,
     work: tokio::task::AbortHandle,
 }
 
@@ -285,6 +293,13 @@ impl Monitor {
                     recording,
                     content_seq.clone(),
                 )),
+                ChatProvider::Antigravity => tokio::spawn(antigravity::follow(
+                    process,
+                    owner,
+                    dirty,
+                    wake,
+                    content_seq.clone(),
+                )),
                 ChatProvider::Claude => tokio::spawn(claude::follow(
                     process,
                     owner,
@@ -302,6 +317,7 @@ impl Monitor {
                 ready: state.binding.last_session.is_none(),
                 daemon_cursor: None,
                 claude_source: None,
+                agy_source: None,
                 questions: Vec::new(),
                 question_page: QuestionPage::default(),
                 question_cursor: None,
@@ -328,7 +344,7 @@ impl Monitor {
         path: Option<PathBuf>,
     ) {
         if let Some(process) = Process::new(pid) {
-            if provider == ChatProvider::Claude && !rollout::valid_uuid(&id) {
+            if provider != ChatProvider::Codex && !rollout::valid_uuid(&id) {
                 return;
             }
             self.0.lock().unwrap().reported = Some((
@@ -339,6 +355,7 @@ impl Monitor {
                         && match provider {
                             ChatProvider::Codex => rollout::rollout_id(p) == Some(id.as_str()),
                             ChatProvider::Claude => claude::transcript_matches(p, &id),
+                            ChatProvider::Antigravity => antigravity::transcript_matches(p, &id),
                         }
                 }),
             ));
@@ -384,7 +401,7 @@ impl Monitor {
         // A new checkbox state or review summary is a new native presentation.
         // Ignore terminal coordinates, which can change during a resize.
         let mut identity = question.id.clone();
-        if live.chat.provider == ChatProvider::Claude {
+        if live.chat.provider != ChatProvider::Codex {
             use std::hash::{DefaultHasher, Hash, Hasher};
             let mut state = DefaultHasher::new();
             question.question.hash(&mut state);
@@ -448,6 +465,11 @@ impl Monitor {
             || live.chat.binding != binding
         {
             return false;
+        }
+        if provider == ChatProvider::Antigravity {
+            return live.agy_source.as_ref().is_some_and(|source| {
+                source.current(process, state.reported.as_ref().filter(|r| r.0 == process))
+            });
         }
         if provider == ChatProvider::Claude {
             return live
@@ -613,6 +635,13 @@ pub(crate) fn foreground_chat(shell: u32) -> Option<(ChatProvider, u32)> {
     match agent {
         Agent::Codex => Some((ChatProvider::Codex, pid)),
         Agent::Claude => Some((ChatProvider::Claude, pid)),
+        Agent::Antigravity
+            if job.processes.iter().any(|process| {
+                process.pid == pid && crate::detect::is_interactive_antigravity_process(process)
+            }) =>
+        {
+            Some((ChatProvider::Antigravity, pid))
+        }
         _ => None,
     }
 }
@@ -690,6 +719,7 @@ mod tests {
             ready: true,
             daemon_cursor: None,
             claude_source: None,
+            agy_source: None,
             questions: Vec::new(),
             question_page: QuestionPage::default(),
             question_cursor: None,

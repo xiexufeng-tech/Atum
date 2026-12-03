@@ -1623,6 +1623,30 @@ impl App {
             params.agent_session_id,
             params.agent_session_path,
         );
+        use crate::codex_transcript::ChatProvider;
+        let provider = match (params.source.as_str(), agent_label.as_str()) {
+            ("atum:codex", "codex") => Some(ChatProvider::Codex),
+            ("atum:claude", "claude") => Some(ChatProvider::Claude),
+            ("atum:antigravity_cli", "agy") => Some(ChatProvider::Antigravity),
+            _ => None,
+        };
+        if provider == Some(ChatProvider::Antigravity) {
+            // agy also fires hooks for interrupted background conversations it restarts.
+            // A live presence lock identifies the conversation open in this pane.
+            let foreground_id = self
+                .lookup_runtime_sender(ws_idx, pane_id)
+                .and_then(|runtime| runtime.child_pid())
+                .and_then(crate::codex_transcript::foreground_chat)
+                .filter(|(provider, _)| *provider == ChatProvider::Antigravity)
+                .and_then(|(_, pid)| crate::codex_transcript::antigravity_presence_id(pid));
+            if foreground_id
+                .as_deref()
+                .zip(session_ref.as_ref())
+                .is_some_and(|(foreground, reported)| foreground != reported.value)
+            {
+                return encode_success(id, ResponseResult::Ok {});
+            }
+        }
         self.handle_internal_event(crate::events::AppEvent::AgentSessionReported {
             pane_id,
             session_ref: session_ref.clone(),
@@ -1635,12 +1659,6 @@ impl App {
         });
         let applied =
             report_is_newer && self.session_report_applied(ws_idx, pane_id, session_ref.as_ref());
-        use crate::codex_transcript::ChatProvider;
-        let provider = match (params.source.as_str(), agent_label.as_str()) {
-            ("atum:codex", "codex") => Some(ChatProvider::Codex),
-            ("atum:claude", "claude") => Some(ChatProvider::Claude),
-            _ => None,
-        };
         if let Some(provider) = provider.filter(|_| applied) {
             if let (Some(session), Some((runtime, _))) =
                 (session_ref.as_ref(), self.lookup_runtime(ws_idx, pane_id))

@@ -7,19 +7,23 @@ fn relevant(path: &Path) -> bool {
             .is_some_and(|n| n == super::daemon::EVENTS || n == super::daemon::STATE_DB)
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn open_files(pid: u32) -> Vec<PathBuf> {
+    matching_files(pid, relevant)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn matching_files(pid: u32, matches: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     std::fs::read_dir(format!("/proc/{pid}/fd"))
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| std::fs::read_link(entry.path()).ok())
-        .filter(|path| relevant(path))
+        .filter(|path| matches(path))
         .collect()
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn open_files(pid: u32) -> Vec<PathBuf> {
+pub(super) fn matching_files(pid: u32, matches: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     use std::ffi::OsStr;
     use std::mem::{size_of, size_of_val, MaybeUninit};
     use std::os::unix::ffi::OsStrExt;
@@ -91,12 +95,12 @@ pub(super) fn open_files(pid: u32) -> Vec<PathBuf> {
             let end = path.iter().position(|c| *c == 0)?;
             let bytes = unsafe { std::slice::from_raw_parts(path.as_ptr().cast::<u8>(), end) };
             let path = std::path::Path::new(OsStr::from_bytes(bytes));
-            relevant(path).then(|| path.to_path_buf())
+            matches(path).then(|| path.to_path_buf())
         })
         .collect()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(super) fn open_files(_pid: u32) -> Vec<PathBuf> {
+pub(super) fn matching_files(_pid: u32, _matches: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     Vec::new()
 }

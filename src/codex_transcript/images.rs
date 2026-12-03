@@ -298,7 +298,27 @@ fn read_under(root: &Path, path: &Path) -> Option<ChatImage> {
     {
         return None;
     }
-    let file = open_beneath(root, relative)?;
+    read_thumbnail(open_beneath(root, relative)?)
+}
+
+// agy copies user media to a private directory under the bound conversation.
+// Open the fixed directory relative to the conversation, rejecting symlinks.
+pub(super) fn agy_upload(conversation: &Path, uri: &str) -> Option<ChatImage> {
+    let path = Path::new(uri);
+    let filename = path.file_name()?.to_str()?;
+    let uploads = conversation.join(".user_uploaded");
+    if !filename.starts_with("uploaded_media_") || !path.is_absolute() {
+        return None;
+    }
+    let parent = path.parent()?;
+    if parent != uploads && parent.canonicalize().ok()? != uploads.canonicalize().ok()? {
+        return None;
+    }
+    let relative = Path::new(".user_uploaded").join(filename);
+    read_thumbnail(open_beneath(conversation, &relative)?)
+}
+
+fn read_thumbnail(file: File) -> Option<ChatImage> {
     let metadata = file.metadata().ok()?;
     #[cfg(unix)]
     {

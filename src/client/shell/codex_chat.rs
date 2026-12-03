@@ -503,7 +503,7 @@ impl ClientShellState {
             {
                 if let Some(draft) = self.chat.drafts.get_mut(&target) {
                     if !draft.images.is_empty() && !hit.supports_image_input {
-                        self.set_endpoint_error("请升级 Atum 服务端后再发送图片。");
+                        self.set_endpoint_error(crate::client::CHAT_IMAGES_UNSUPPORTED);
                     } else if draft.editor.len() > crate::protocol::MAX_CHAT_INPUT {
                         self.set_endpoint_error("Message exceeds the 64 KiB limit.");
                     } else if draft.pending.is_none()
