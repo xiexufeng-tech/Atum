@@ -75,6 +75,7 @@ enum Format {
 
 #[derive(Default)]
 pub(super) struct Reader {
+    pub(super) settings: super::settings::Settings,
     cwd: Option<PathBuf>,
     pub(super) candidates: Vec<PathBuf>,
     hint: Option<String>,
@@ -135,6 +136,7 @@ impl Reader {
     }
 
     fn reset(&mut self) {
+        self.settings = Default::default();
         self.tail = super::Jsonl::default();
         self.last_format = None;
         self.last_image_call = None;
@@ -280,6 +282,12 @@ impl Reader {
             return false;
         }
         self.record_number += 1;
+        if record["type"] == "turn_context" {
+            let settings = super::settings::Settings::turn(payload);
+            let changed = self.settings != settings;
+            self.settings = settings;
+            return changed;
+        }
         let mut changed = self.question_event(record);
         // Once a tool or reasoning item enters this turn, its terminal output
         // must never be mistaken for a plain assistant reply.

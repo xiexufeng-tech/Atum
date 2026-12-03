@@ -106,6 +106,7 @@ impl AppPolicy {
 
 pub struct App {
     pub state: AppState,
+    native_control: api::controls::Registry,
     pub(crate) pixel_mouse_available: bool,
     pub(crate) terminal_runtimes: crate::terminal::TerminalRuntimeRegistry,
     pub event_tx: mpsc::Sender<AppEvent>,
@@ -638,6 +639,7 @@ impl App {
             toast_deadline: None,
             last_api_notification_at: None,
             state,
+            native_control: Default::default(),
             pixel_mouse_available: false,
             terminal_runtimes: restored_terminal_runtimes,
             event_tx,

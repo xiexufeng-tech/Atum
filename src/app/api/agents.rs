@@ -131,7 +131,15 @@ impl App {
             ));
             return true;
         }
-        let validated = match self.validate_agent_prompt(request.id, &params, idle_only) {
+        if params.text.is_empty() {
+            let _ = respond_to.send(encode_error(
+                request.id,
+                "empty_agent_prompt",
+                "agent prompt must not be empty",
+            ));
+            return true;
+        }
+        let validated = match self.validate_agent_prompt(request.id, &params.target, idle_only) {
             Ok(validated) => validated,
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -194,17 +202,10 @@ impl App {
     fn validate_agent_prompt(
         &self,
         id: String,
-        params: &AgentPromptParams,
+        target: &str,
         idle_only: bool,
     ) -> Result<ValidatedAgentPrompt, String> {
-        if params.text.is_empty() {
-            return Err(encode_error(
-                id,
-                "empty_agent_prompt",
-                "agent prompt must not be empty",
-            ));
-        }
-        let resolved = match self.resolve_agent_target(&params.target) {
+        let resolved = match self.resolve_agent_target(target) {
             Ok(resolved) => resolved,
             Err(err) => return Err(encode_error_body(id, self.agent_target_error_body(err))),
         };
@@ -215,43 +216,47 @@ impl App {
             .and_then(|workspace| workspace.terminal_id(resolved.pane_id))
             .cloned()
         else {
-            return Err(agent_not_found(id, &params.target));
+            return Err(agent_not_found(id, target));
         };
         let Some(terminal) = self.state.terminals.get(&terminal_id) else {
-            return Err(agent_not_found(id, &params.target));
+            return Err(agent_not_found(id, target));
         };
         if terminal.state == crate::detect::AgentState::Blocked {
             return Err(encode_error(
                 id,
                 "agent_blocked",
-                format!(
-                    "agent {} is blocked and requires interactive input",
-                    params.target
-                ),
+                format!("agent {} is blocked and requires interactive input", target),
             ));
         }
         let Some(expected_agent) = terminal.effective_known_agent() else {
-            return Err(agent_not_ready(id, &params.target));
+            return Err(agent_not_ready(id, target));
         };
         if terminal.managed_agent_launch_pending() {
-            return Err(agent_not_ready(id, &params.target));
+            return Err(agent_not_ready(id, target));
         }
         let Some(runtime) = self.lookup_runtime_sender(resolved.ws_idx, resolved.pane_id) else {
-            return Err(agent_not_found(id, &params.target));
+            return Err(agent_not_found(id, target));
         };
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
             return Err(encode_error(
                 id,
                 "agent_not_ready",
-                format!(
-                    "agent {} is no longer the pane foreground process",
-                    params.target
-                ),
+                format!("agent {} is no longer the pane foreground process", target),
             ));
         }
         let Some(agent) = self.agent_info(resolved.ws_idx, resolved.pane_id) else {
-            return Err(agent_not_found(id, &params.target));
+            return Err(agent_not_found(id, target));
         };
+        if self.control_pending(terminal_id.as_str()) {
+            return Err(encode_error(
+                id,
+                "agent_busy",
+                "The native agent menu is active",
+            ));
+        }
+        if !idle_only && runtime.has_native_approval() {
+            return Err(encode_error(id, "agent_blocked", "approval_required"));
+        }
         let pending = if idle_only {
             let (native, busy, blocked_reason) = inspect_agent(terminal, runtime, &agent);
             if let Some(reason) = blocked_reason {
@@ -273,7 +278,7 @@ impl App {
                 AgentStatus::Working | AgentStatus::Blocked => false,
             };
             if !ready || !has_ready_composer(runtime, expected_agent, &native) {
-                return Err(agent_not_ready(id, &params.target));
+                return Err(agent_not_ready(id, target));
             }
             Some(crate::terminal::state::PendingPrompt {
                 state_seq: agent.state_change_seq,
@@ -291,6 +296,28 @@ impl App {
             expected_agent,
             agent,
         })
+    }
+
+    pub(crate) fn reserve_attachment_turn(
+        &mut self,
+        id: String,
+        target: &str,
+    ) -> Result<(String, std::sync::Arc<std::sync::atomic::AtomicBool>), String> {
+        let validated = self.validate_agent_prompt(id.clone(), target, true)?;
+        let runtime = self
+            .lookup_runtime_sender(validated.ws_idx, validated.pane_id)
+            .ok_or_else(|| agent_not_found(id.clone(), target))?;
+        let (chat, _) = runtime
+            .codex_chat()
+            .ok_or_else(|| agent_not_ready(id, target))?;
+        let pending = validated.pending.expect("guarded turn");
+        let failed = pending.failed.clone();
+        self.state
+            .terminals
+            .get_mut(validated.agent.terminal_id.as_str())
+            .unwrap()
+            .pending_prompt = Some(pending);
+        Ok((chat.binding, failed))
     }
 
     fn submit_agent_prompt(
@@ -576,9 +603,10 @@ fn inspect_agent(
             },
         )
     });
-    let blocked = native
-        .question
-        .clone()
+    let blocked = runtime
+        .has_native_approval()
+        .then(|| "approval_required".to_owned())
+        .or_else(|| native.question.clone())
         .or_else(|| {
             detection
                 .as_ref()
@@ -709,7 +737,7 @@ mod tests {
         let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
         terminal.set_agent_name("reviewer".into());
         terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
-        let screen = "\x1b[?2004h\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\r\n\r\n  ? for shortcuts\x1b[1;3H";
+        let screen = "\x1b[?2004h\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\r\n\r\n  ← for agents · ? for shortcuts\x1b[1;3H";
         let (runtime, _rx) =
             crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
                 80,

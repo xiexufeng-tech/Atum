@@ -3,7 +3,7 @@ use crate::protocol::CodexChatAnswer;
 
 pub(super) struct QuestionCard {
     prompt: ChatQuestion,
-    cursor: usize,
+    cursor: Option<usize>,
     pub(super) custom: Option<Draft>,
     scroll: ScrollHandle,
     submission: Option<Submission>,
@@ -21,8 +21,8 @@ enum Submission {
 impl QuestionCard {
     fn new(prompt: ChatQuestion) -> Self {
         Self {
+            cursor: crate::client::chat_controls::initial_option(&prompt),
             prompt,
-            cursor: 0,
             custom: None,
             scroll: ScrollHandle::new(),
             submission: None,
@@ -64,7 +64,7 @@ impl Chat {
         }
         match (&mut self.question, prompt) {
             (Some(card), Some(prompt)) if card.prompt.id == prompt.id => {
-                card.cursor = card.cursor.min(prompt.options.len().saturating_sub(1));
+                card.cursor = card.cursor.filter(|&index| index < prompt.options.len());
                 card.prompt = prompt;
             }
             (_, prompt) => {
@@ -94,7 +94,17 @@ impl Chat {
         {
             return;
         }
-        card.cursor = option;
+        card.cursor = Some(option);
+        if self.controls.as_ref().is_some_and(|bar| bar.prompt) {
+            self.control_action(
+                ChatControlAction::Choose {
+                    id: question_id.to_owned(),
+                    index: option,
+                },
+                cx,
+            );
+            return;
+        }
         if card.prompt.custom_option == Some(option) {
             card.custom.get_or_insert_with(Draft::default);
             card.error = None;
@@ -160,7 +170,7 @@ impl Chat {
             images: Vec::new(),
             request_id: 0,
         };
-        card.cursor = option;
+        card.cursor = Some(option);
         if self
             .input
             .send(ClientLoopEvent::DesktopChatSend {
@@ -222,23 +232,39 @@ impl Chat {
         }
         let last = card.prompt.options.len().saturating_sub(1);
         match key.key.as_str() {
+            "escape"
+                if !event.is_held && self.controls.as_ref().is_some_and(|bar| bar.can_close) =>
+            {
+                self.control_action(ChatControlAction::Close, cx);
+            }
             "f6" | "escape" if !event.is_held => self.terminal.focus(window),
             "up" | "down" | "home" | "end" if card.submission.is_none() => {
                 card.cursor = match key.key.as_str() {
-                    "up" => card.cursor.saturating_sub(1),
-                    "down" => (card.cursor + 1).min(last),
-                    "home" => 0,
-                    _ => last,
+                    "up" => crate::client::chat_controls::step_option(
+                        card.cursor,
+                        card.prompt.options.len(),
+                        -1,
+                    ),
+                    "down" => crate::client::chat_controls::step_option(
+                        card.cursor,
+                        card.prompt.options.len(),
+                        1,
+                    ),
+                    "home" => Some(0),
+                    _ => Some(last),
                 };
                 // The question text precedes the option rows.
-                card.scroll.scroll_to_item(card.cursor + 1);
+                if let Some(index) = card.cursor {
+                    card.scroll.scroll_to_item(index + 1);
+                }
             }
             "enter" | "space"
                 if !event.is_held && (key.key == "enter" || card.prompt.multi_select) =>
             {
                 let id = card.prompt.id.clone();
-                let option = card.cursor;
-                self.choose_answer(&id, option, window, cx);
+                if let Some(option) = card.cursor {
+                    self.choose_answer(&id, option, window, cx);
+                }
             }
             _ => {}
         }
@@ -250,7 +276,9 @@ impl Chat {
     pub(super) fn question_card(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let card = self.question.as_ref().expect("rendering active question");
         let prompt = &card.prompt;
-        let ready = card.submission.is_none() && !self.target.binding.is_empty();
+        let ready = card.submission.is_none()
+            && !self.target.binding.is_empty()
+            && !self.controls.as_ref().is_some_and(|bar| bar.busy);
         let focused = self.focus.is_focused(window);
         let mut list = div()
             .id("question-options")
@@ -279,7 +307,7 @@ impl Chat {
             );
         for (index, option) in prompt.options.iter().enumerate() {
             let enabled = crate::client::chat_option_enabled(prompt, index);
-            let selected = index == card.cursor && (focused || card.submission.is_some());
+            let selected = Some(index) == card.cursor && (focused || card.submission.is_some());
             let id = prompt.id.clone();
             list = list.child(
                 div()
@@ -320,6 +348,7 @@ impl Chat {
         }
         let status = match (&card.error, &card.submission) {
             (Some(error), _) => error.as_str(),
+            _ if self.controls.as_ref().is_some_and(|bar| bar.busy) => "正在处理…",
             (_, Some(Submission::Sending { .. })) => "正在提交回答…",
             (_, Some(Submission::Accepted)) => "已提交回答",
             _ if card.custom.is_some() => "Enter 提交　Esc 取消",

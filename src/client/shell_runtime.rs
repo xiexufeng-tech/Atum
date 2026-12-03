@@ -867,6 +867,7 @@ pub(super) fn finish_client_shell_input(
         if let ClientMessage::EndpointControl { kind, data } = &request {
             if kind == crate::protocol::CODEX_CHAT_SUBMIT
                 || kind == crate::protocol::CHAT_IMAGE_SUBMIT
+                || kind == crate::protocol::CHAT_ATTACHMENT_SUBMIT
             {
                 let delivery = if active_endpoint_online && pending_activation.is_none() {
                     write_to_server(endpoints, &request).map_err(|error| error.to_string())

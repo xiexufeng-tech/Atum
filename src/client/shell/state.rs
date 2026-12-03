@@ -620,6 +620,11 @@ impl ClientShellOverlay {
 
 #[derive(Debug)]
 pub(super) enum PendingEndpointKind {
+    ChatControl {
+        target: super::codex_chat::ChatTarget,
+        open: Option<crate::api::schema::AgentControlKind>,
+        approval: Option<String>,
+    },
     Generic,
     ProductAnnouncementDismiss {
         version: String,

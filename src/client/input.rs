@@ -312,7 +312,7 @@ fn send_unix_input_chunks(
         let bytes = chunks.concat();
         if std::str::from_utf8(&bytes)
             .ok()
-            .and_then(super::clipboard_images::chat_image_path)
+            .and_then(super::clipboard_images::chat_attachment_path)
             .is_some()
         {
             chunks = vec![bytes];

@@ -94,6 +94,9 @@ pub enum ResponseResult {
     TabList {
         tabs: Vec<TabInfo>,
     },
+    AgentControl {
+        control: super::AgentControlState,
+    },
     AgentInfo {
         agent: AgentInfo,
     },

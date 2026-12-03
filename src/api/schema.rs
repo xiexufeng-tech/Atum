@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+mod agent_control;
 pub mod agents;
 pub mod commands;
 pub mod common;
@@ -15,6 +16,7 @@ pub mod tabs;
 pub mod workspaces;
 pub mod worktrees;
 
+pub use agent_control::*;
 pub use agents::*;
 pub use commands::*;
 pub use common::*;
@@ -78,6 +80,10 @@ operations::define_operations! {
     TabRename(TabRenameParams) => "tab.rename", true, true;
     TabMove(TabMoveParams) => "tab.move", true, true;
     TabClose(TabTarget) => "tab.close", true, true;
+    AgentControlStatus(AgentControlTarget) => "agent.control.status", false, true;
+    AgentControlOptions(AgentControlOptionsParams) => "agent.control.options", true, true;
+    AgentControlSet(AgentControlSetParams) => "agent.control.set", true, true;
+    AgentControlApprove(AgentControlApproveParams) => "agent.control.approve", true, true;
     AgentList(EmptyParams) => "agent.list", false, false;
     AgentGet(AgentTarget) => "agent.get", false, false;
     AgentInspect(AgentTarget) => "agent.inspect", false, false;
@@ -91,6 +97,7 @@ operations::define_operations! {
     AgentStart(AgentStartParams) => "agent.start", true, false;
     AgentPrompt(AgentPromptParams) => "agent.prompt", true, false;
     AgentPromptIdle(AgentPromptParams) => "agent.prompt_idle", true, false;
+    AgentPromptFiles(AgentPromptFilesParams) => "agent.prompt_files", true, false;
     AgentWait(AgentWaitParams) => "agent.wait", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;

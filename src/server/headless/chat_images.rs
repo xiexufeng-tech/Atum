@@ -1,10 +1,11 @@
 use super::*;
 use crate::codex_transcript::ChatProvider;
-use crate::protocol::{ChatImageUpload, CodexChatSubmit};
+use crate::protocol::{ChatAttachmentKind, ChatAttachmentUpload, CodexChatSubmit};
 
 #[derive(Debug)]
 pub(crate) struct PendingChatImages {
-    paths: Vec<PathBuf>,
+    images: Vec<PathBuf>,
+    files: Vec<(tempfile::TempDir, String)>,
     pasted: usize,
     deadline: Instant,
     input_time: Option<Instant>,
@@ -30,40 +31,175 @@ fn only_image_markers(mut text: &str, count: usize) -> bool {
     count > 0 && text.is_empty()
 }
 
-fn stage_uploads(client_id: u64, uploads: &[ChatImageUpload]) -> Result<Vec<PathBuf>, String> {
-    use base64::engine::general_purpose::STANDARD;
-    let mut total = 0;
-    let mut paths = Vec::new();
-    let result = uploads.iter().try_for_each(|upload| {
-        let remaining = protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD - total;
-        if upload.data_base64.len() > remaining.div_ceil(3) * 4 {
-            return Err("图片总大小超过 16 MiB。".to_owned());
-        }
-        let bytes = STANDARD
-            .decode(&upload.data_base64)
-            .map_err(|_| "图片编码无效。")?;
-        if bytes.len() > remaining {
-            return Err("图片总大小超过 16 MiB。".into());
-        }
-        let extension = match image::guess_format(&bytes) {
-            Ok(image::ImageFormat::Png) => "png",
-            Ok(image::ImageFormat::Jpeg) => "jpg",
-            Ok(image::ImageFormat::Gif) => "gif",
-            Ok(image::ImageFormat::WebP) => "webp",
-            Ok(image::ImageFormat::Bmp) => "bmp",
-            _ => return Err("无法识别附件的图片格式。".into()),
-        };
-        let staged = crate::server::clipboard_image::stage(client_id, extension, &bytes)
-            .map_err(|err| format!("保存图片附件失败：{err}"))?;
-        paths.push(staged.path);
-        total += bytes.len();
-        Ok(())
-    });
-    if let Err(error) = result {
-        crate::server::clipboard_image::remove_files(paths);
-        return Err(error);
+impl Drop for PendingChatImages {
+    fn drop(&mut self) {
+        crate::server::clipboard_image::remove_files(self.images.split_off(self.pasted));
     }
-    Ok(paths)
+}
+
+impl PendingChatImages {
+    pub(crate) fn stage(
+        client_id: u64,
+        provider: ChatProvider,
+        text: &str,
+        uploads: &[ChatAttachmentUpload],
+    ) -> Result<Self, String> {
+        use base64::engine::general_purpose::STANDARD;
+        if uploads.is_empty() || uploads.len() > protocol::MAX_CHAT_ATTACHMENTS {
+            return Err("每条附件消息需要 1 至 4 个附件。".into());
+        }
+        if text.len() > protocol::MAX_CHAT_INPUT
+            || text
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+        {
+            return Err("消息超过 64 KiB 或包含终端控制字符。".into());
+        }
+        if provider == ChatProvider::Antigravity
+            && text.trim().is_empty()
+            && uploads
+                .iter()
+                .all(|item| item.kind == ChatAttachmentKind::Image)
+        {
+            return Err("agy 发送图片时需要文字。请补充说明后再发送。".into());
+        }
+        let mut pending = Self {
+            images: Vec::new(),
+            files: Vec::new(),
+            pasted: 0,
+            deadline: Instant::now() + Duration::from_secs(12),
+            input_time: None,
+            clearing_startup_path: false,
+        };
+        let mut remaining = protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD;
+        for upload in uploads {
+            if upload.data_base64.len() > remaining.div_ceil(3) * 4 {
+                return Err("附件合计不能超过 16 MiB。".into());
+            }
+            let bytes = STANDARD
+                .decode(&upload.data_base64)
+                .map_err(|_| "附件编码无效。")?;
+            remaining = remaining
+                .checked_sub(bytes.len())
+                .ok_or("附件合计不能超过 16 MiB。")?;
+            match upload.kind {
+                ChatAttachmentKind::File => {
+                    let dir = crate::server::clipboard_image::stage_chat_file(&upload.name, &bytes)
+                        .map_err(|e| format!("保存文件附件失败：{e}"))?;
+                    pending.files.push((dir, upload.name.clone()));
+                }
+                ChatAttachmentKind::Image => {
+                    let extension = match image::guess_format(&bytes) {
+                        Ok(image::ImageFormat::Png) => "png",
+                        Ok(image::ImageFormat::Jpeg) => "jpg",
+                        Ok(image::ImageFormat::Gif) => "gif",
+                        Ok(image::ImageFormat::WebP) => "webp",
+                        Ok(image::ImageFormat::Bmp) => "bmp",
+                        _ => return Err("无法识别附件的图片格式。".into()),
+                    };
+                    let staged =
+                        crate::server::clipboard_image::stage(client_id, extension, &bytes)
+                            .map_err(|e| format!("保存图片附件失败：{e}"))?;
+                    pending.images.push(staged.path);
+                }
+            }
+        }
+        Ok(pending)
+    }
+
+    // Preserve paths until expiry so that the agent can open them after its turn starts.
+    pub(crate) fn submitted(&mut self) {
+        for (dir, _) in self.files.drain(..) {
+            let _ = dir.keep();
+        }
+    }
+
+    fn message_text(&self, text: &str) -> Result<String, String> {
+        if self.files.is_empty() {
+            return Ok(text.to_owned());
+        }
+        let mut message = text.to_owned();
+        if !message.is_empty() {
+            message.push_str("\n\n");
+        }
+        message.push_str("附件文件：");
+        for (dir, name) in &self.files {
+            let path = dir.path().join(name);
+            let path = path.to_str().ok_or("临时文件路径不是有效的 UTF-8。")?;
+            message.push('\n');
+            message.push_str(&serde_json::to_string(path).map_err(|e| e.to_string())?);
+        }
+        Ok(message)
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        runtime: &crate::terminal::TerminalRuntime,
+        provider: ChatProvider,
+        text: &str,
+    ) -> Result<Option<Bytes>, String> {
+        if Instant::now() >= self.deadline {
+            return Err("智能体未确认图片附件。请检查左侧输入框，再重试。".into());
+        }
+        if self.pasted > 0 && runtime.chat_input_time() != self.input_time {
+            return Err("左侧输入已更改。请检查终端中的附件后再发送。".into());
+        }
+        if self.clearing_startup_path {
+            if !runtime.chat_composer_empty(provider) {
+                return Ok(None);
+            }
+            self.pasted = 0;
+            self.clearing_startup_path = false;
+        } else if self.pasted > 0 {
+            let Some(editor) = runtime.chat_attachment_editor(provider) else {
+                return Ok(None);
+            };
+            let confirmed = match &editor {
+                crate::pane::AttachmentEditor::Text(text) => only_image_markers(text, self.pasted),
+                crate::pane::AttachmentEditor::MediaCount(count) => *count == self.pasted,
+            };
+            if !confirmed {
+                // Codex's provisional startup editor explicitly treats paths as text.
+                // Remove only our unchanged path before replaying it to the real editor.
+                if provider == ChatProvider::Codex
+                    && self.pasted == 1
+                    && self
+                        .input_time
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
+                    && self.images[0].to_str().is_some_and(|s| {
+                        matches!(&editor, crate::pane::AttachmentEditor::Text(text) if s.chars().filter(|c| !c.is_whitespace()).eq(text.chars()))
+                    })
+                {
+                    runtime
+                        .try_send_bytes(Bytes::from_static(b"\x15"))
+                        .map_err(|_| "终端输入队列暂不可用。")?;
+                    self.clearing_startup_path = true;
+                    self.input_time = runtime.chat_input_time();
+                }
+                return Ok(None);
+            }
+        }
+        if let Some(path) = self.images.get(self.pasted) {
+            let path = path.to_str().ok_or("临时图片路径不是有效的 UTF-8。")?;
+            runtime
+                .try_send_paste(path.into())
+                .map_err(|_| "终端输入队列暂不可用。")?;
+            self.input_time = runtime.chat_input_time();
+            self.pasted += 1;
+            return Ok(None);
+        }
+        let message = self.message_text(text)?;
+        let bytes = if message.is_empty() {
+            let enter = crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            );
+            runtime.encode_terminal_key(enter.into())
+        } else {
+            app::codex_chat_submission(runtime, &message)
+        };
+        Ok(Some(bytes.into()))
+    }
 }
 
 impl HeadlessServer {
@@ -72,30 +208,17 @@ impl HeadlessServer {
         client_id: u64,
         request: &mut CodexChatSubmit,
     ) -> Result<PendingChatImages, String> {
-        if request.images.len() > protocol::MAX_CHAT_IMAGES
-            || request.request_id == 0
-            || request.answer.is_some()
-        {
-            return Err("图片请求无效，每条消息最多附带四张图片。".into());
+        if request.request_id == 0 || request.answer.is_some() {
+            return Err("附件请求无效。".into());
         }
         let runtime = self.chat_target(client_id, request)?;
         self.check_chat_composer(request, runtime)?;
-        // agy leaves staged media in its editor when Enter is pressed without text.
-        if ChatProvider::from_binding(&request.binding) == ChatProvider::Antigravity
-            && request.text.trim().is_empty()
-        {
-            return Err("agy 发送图片时需要文字。请在 Chat 中补充说明后再发送。".into());
-        }
-        let paths = stage_uploads(client_id, &std::mem::take(&mut request.images))?;
-        // Codex can read a staged file after the client disconnects. The shared
-        // staging directory expires old files independently of client lifetime.
-        Ok(PendingChatImages {
-            paths,
-            pasted: 0,
-            input_time: None,
-            clearing_startup_path: false,
-            deadline: Instant::now() + Duration::from_secs(12),
-        })
+        PendingChatImages::stage(
+            client_id,
+            ChatProvider::from_binding(&request.binding),
+            &request.text,
+            &std::mem::take(&mut request.images),
+        )
     }
 
     pub(super) fn poll_chat_images(
@@ -104,7 +227,19 @@ impl HeadlessServer {
         request: CodexChatSubmit,
         mut pending: PendingChatImages,
     ) {
-        let result = self.advance_chat_images(client_id, &request, &mut pending);
+        let result = self.chat_target(client_id, &request).and_then(|runtime| {
+            let Some(bytes) = pending.advance(
+                runtime,
+                ChatProvider::from_binding(&request.binding),
+                &request.text,
+            )?
+            else {
+                return Ok(false);
+            };
+            self.send_chat_input(runtime, &request.binding, bytes)?;
+            pending.submitted();
+            Ok(true)
+        });
         match result {
             Ok(false) => {
                 let tx = self.server_event_tx.clone();
@@ -120,87 +255,9 @@ impl HeadlessServer {
                 });
             }
             result => {
-                if result.is_err() {
-                    crate::server::clipboard_image::remove_files(
-                        pending.paths.split_off(pending.pasted),
-                    );
-                }
                 self.chat_receipt(client_id, request, result.err());
             }
         }
-    }
-
-    fn advance_chat_images(
-        &self,
-        client_id: u64,
-        request: &CodexChatSubmit,
-        pending: &mut PendingChatImages,
-    ) -> Result<bool, String> {
-        let runtime = self.chat_target(client_id, request)?;
-        if Instant::now() >= pending.deadline {
-            return Err("智能体未确认图片附件。请检查左侧输入框，再重试。".into());
-        }
-        let provider = ChatProvider::from_binding(&request.binding);
-        if pending.pasted > 0 && runtime.chat_input_time() != pending.input_time {
-            return Err("左侧输入已更改。请检查终端中的附件后再发送。".into());
-        }
-        if pending.clearing_startup_path {
-            if !runtime.chat_composer_empty(provider) {
-                return Ok(false);
-            }
-            pending.pasted = 0;
-            pending.clearing_startup_path = false;
-        } else if pending.pasted > 0 {
-            let Some(editor) = runtime.chat_attachment_editor(provider) else {
-                return Ok(false);
-            };
-            let confirmed = match &editor {
-                crate::pane::AttachmentEditor::Text(text) => {
-                    only_image_markers(text, pending.pasted)
-                }
-                crate::pane::AttachmentEditor::MediaCount(count) => *count == pending.pasted,
-            };
-            if !confirmed {
-                // Codex's provisional startup editor explicitly treats paths as text.
-                // Remove only our unchanged path before replaying it to the real editor.
-                if provider == ChatProvider::Codex
-                    && pending.pasted == 1
-                    && pending
-                        .input_time
-                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
-                    && pending.paths[0].to_str().is_some_and(|s| {
-                        matches!(&editor, crate::pane::AttachmentEditor::Text(text) if s.chars().filter(|c| !c.is_whitespace()).eq(text.chars()))
-                    })
-                {
-                    runtime
-                        .try_send_bytes(Bytes::from_static(b"\x15"))
-                        .map_err(|_| "终端输入队列暂不可用。")?;
-                    pending.clearing_startup_path = true;
-                    pending.input_time = runtime.chat_input_time();
-                }
-                return Ok(false);
-            }
-        }
-        if let Some(path) = pending.paths.get(pending.pasted) {
-            let path = path.to_str().ok_or("临时图片路径不是有效的 UTF-8。")?;
-            runtime
-                .try_send_paste(path.into())
-                .map_err(|_| "终端输入队列暂不可用。")?;
-            pending.input_time = runtime.chat_input_time();
-            pending.pasted += 1;
-            return Ok(false);
-        }
-        let bytes = if request.text.is_empty() {
-            let enter = crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Enter,
-                crossterm::event::KeyModifiers::NONE,
-            );
-            runtime.encode_terminal_key(enter.into())
-        } else {
-            app::codex_chat_submission(runtime, &request.text)
-        };
-        self.send_chat_input(runtime, &request.binding, bytes.into())?;
-        Ok(true)
     }
 
     pub(super) fn chat_receipt(
@@ -224,6 +281,76 @@ impl HeadlessServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn different_hosts_and_duplicate_names_use_independent_copies_for_every_provider() {
+        use base64::engine::general_purpose::STANDARD;
+        let file = |bytes: &[u8]| ChatAttachmentUpload {
+            name: "同名 notes.md".into(),
+            kind: ChatAttachmentKind::File,
+            data_base64: STANDARD.encode(bytes),
+        };
+        for provider in [
+            ChatProvider::Codex,
+            ChatProvider::Claude,
+            ChatProvider::Antigravity,
+        ] {
+            let mut turn =
+                PendingChatImages::stage(11, provider, "", &[file(b"one"), file(b"two")]).unwrap();
+            let paths: Vec<_> = turn
+                .files
+                .iter()
+                .map(|(dir, name)| dir.path().join(name))
+                .collect();
+            assert_ne!(paths[0].parent(), paths[1].parent());
+            let message = turn.message_text("read").unwrap();
+            for (path, bytes) in paths.iter().zip([b"one", b"two"]) {
+                assert_eq!(path.file_name().unwrap(), "同名 notes.md");
+                assert!(message.contains(path.to_str().unwrap()));
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+            }
+            turn.submitted();
+            drop(turn);
+            for path in paths {
+                assert!(path.exists());
+                std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            }
+        }
+        let cancelled =
+            PendingChatImages::stage(12, ChatProvider::Claude, "", &[file(b"cancel")]).unwrap();
+        let path = cancelled.files[0].0.path().to_owned();
+        drop(cancelled);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn endpoint_rejects_unsafe_names_and_oversized_uploads() {
+        use base64::engine::general_purpose::STANDARD;
+        let mut file = ChatAttachmentUpload {
+            name: String::new(),
+            kind: ChatAttachmentKind::File,
+            data_base64: STANDARD.encode(b"x"),
+        };
+        for name in ["../outside", "a/b", "..", "line\nbreak", "a\\b", ""] {
+            file.name = name.into();
+            assert!(PendingChatImages::stage(
+                5,
+                ChatProvider::Codex,
+                "",
+                std::slice::from_ref(&file)
+            )
+            .is_err());
+        }
+        file.name = "notes".into();
+        assert!(
+            PendingChatImages::stage(5, ChatProvider::Codex, "", &vec![file.clone(); 5]).is_err()
+        );
+        file.data_base64 = "A".repeat(protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD.div_ceil(3) * 4 + 1);
+        assert!(PendingChatImages::stage(5, ChatProvider::Claude, "", &[file]).is_err());
+        let legacy: ChatAttachmentUpload =
+            serde_json::from_str(r#"{"data_base64":"abc="}"#).unwrap();
+        assert_eq!(legacy.kind, ChatAttachmentKind::Image);
+    }
 
     #[test]
     fn submits_only_after_every_native_attachment_is_present() {

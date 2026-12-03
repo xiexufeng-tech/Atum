@@ -1,8 +1,11 @@
 mod attachments;
+mod controls;
 mod draft;
 mod question;
 
 use super::{ClientLoopEvent, CELL_HEIGHT, CELL_WIDTH};
+use crate::api::schema::AgentControlKind;
+use crate::client::chat_controls::{ChatControlAction, ControlBar};
 use crate::client::endpoint::ClientEndpointId;
 use crate::client::{CHAT_THINKING_FRAMES, CHAT_THINKING_INTERVAL};
 use crate::codex_transcript::{ChatMessage, ChatProvider, ChatQuestion, ChatRole};
@@ -30,9 +33,11 @@ pub(crate) struct DesktopChatPanel {
     pub(crate) focused: bool,
     pub(crate) provider: ChatProvider,
     pub(crate) supports_image_input: bool,
+    pub(crate) supports_file_input: bool,
     pub(crate) messages: Vec<ChatMessage>,
     pub(crate) thinking: bool,
     pub(crate) question: Option<ChatQuestion>,
+    pub(crate) controls: Option<ControlBar>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -84,6 +89,11 @@ impl Panels {
             view.update(cx, |chat, cx| {
                 chat.provider = p.provider;
                 chat.supports_image_input = p.supports_image_input;
+                chat.supports_file_input = p.supports_file_input;
+                if chat.controls != p.controls {
+                    chat.controls = p.controls;
+                    cx.notify();
+                }
                 chat.present_question(p.question, cx);
                 let messages_changed = chat.messages.iter().map(|row| &row.message).ne(&p.messages);
                 if messages_changed || chat.thinking != p.thinking {
@@ -129,7 +139,7 @@ impl Panels {
         self.editors.retain(|key, view| {
             visible.iter().any(|(other, _)| key == other)
                 || !view.read(cx).draft.text.is_empty()
-                || !view.read(cx).attachments.images.is_empty()
+                || !view.read(cx).attachments.items.is_empty()
                 || view.read(cx).attachments.loading
                 || view.read(cx).pending.is_some()
                 || view
@@ -277,12 +287,14 @@ impl Render for ThinkingIndicator {
 struct Chat {
     target: Target,
     supports_image_input: bool,
+    supports_file_input: bool,
     provider: ChatProvider,
     focus: FocusHandle,
     terminal: FocusHandle,
     input: mpsc::UnboundedSender<ClientLoopEvent>,
     messages: Vec<MessageRow>,
     thinking: bool,
+    controls: Option<ControlBar>,
     question: Option<QuestionCard>,
     history: ScrollHandle,
     composer: ScrollHandle,
@@ -323,12 +335,14 @@ impl Chat {
         Self {
             target,
             supports_image_input: false,
+            supports_file_input: false,
             provider,
             focus,
             terminal,
             input,
             messages: Vec::new(),
             thinking: false,
+            controls: None,
             question: None,
             history: ScrollHandle::new(),
             composer: ScrollHandle::new(),
@@ -344,20 +358,38 @@ impl Chat {
 
     fn submit(&mut self, cx: &mut Context<Self>) {
         if self.pending.is_some()
+            || self.controls.as_ref().is_some_and(|bar| bar.busy)
             || self.question.is_some()
             || self.target.binding.is_empty()
             || self.draft.marked.is_some()
             || self.attachments.loading
-            || (self.draft.text.trim().is_empty() && self.attachments.images.is_empty())
+            || (self.draft.text.trim().is_empty() && self.attachments.items.is_empty())
         {
             return;
         }
-        if !self.attachments.images.is_empty() && !self.supports_image_input {
+        if !self.supports_image_input
+            && self
+                .attachments
+                .items
+                .iter()
+                .any(|item| item.preview.is_some())
+        {
             self.error = Some(crate::client::CHAT_IMAGES_UNSUPPORTED.into());
             cx.notify();
             return;
         }
-        let request_id = if self.attachments.images.is_empty() {
+        if !self.supports_file_input
+            && self
+                .attachments
+                .items
+                .iter()
+                .any(|item| item.preview.is_none())
+        {
+            self.error = Some(crate::client::CHAT_FILES_UNSUPPORTED.into());
+            cx.notify();
+            return;
+        }
+        let request_id = if self.attachments.items.is_empty() {
             0
         } else {
             crate::protocol::next_chat_request_id()
@@ -374,7 +406,7 @@ impl Chat {
                     request_id,
                     images: self
                         .attachments
-                        .images
+                        .items
                         .iter()
                         .map(|image| image.upload.clone())
                         .collect(),
@@ -383,7 +415,7 @@ impl Chat {
             .is_ok()
         {
             self.error = None;
-            let timeout_secs = if self.attachments.images.is_empty() {
+            let timeout_secs = if self.attachments.items.is_empty() {
                 12
             } else {
                 30
@@ -465,6 +497,22 @@ impl Chat {
         let key = &event.keystroke;
         if key.modifiers.platform && key.key == "w" {
             window.remove_window();
+            return;
+        }
+        if key.modifiers == gpui::Modifiers::default()
+            && matches!(key.key.as_str(), "f7" | "f8")
+            && self.controls.is_some()
+        {
+            if !event.is_held && self.question.is_none() && self.active_draft().marked.is_none() {
+                let kind = if key.key == "f7" {
+                    AgentControlKind::Model
+                } else {
+                    AgentControlKind::Permission
+                };
+                self.control_action(ChatControlAction::Open(kind), cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         if !self.editor_enabled() {
@@ -735,9 +783,10 @@ impl Render for Chat {
             self.question.as_ref().is_some_and(|card| card.ready())
         } else {
             self.pending.is_none() && !self.attachments.loading
-        } && !self.target.binding.is_empty()
+        } && !self.controls.as_ref().is_some_and(|bar| bar.busy)
+            && !self.target.binding.is_empty()
             && (!self.active_draft().text.trim().is_empty()
-                || (self.question.is_none() && !self.attachments.images.is_empty()))
+                || (self.question.is_none() && !self.attachments.items.is_empty()))
             && self.active_draft().marked.is_none();
         let send = div()
             .id("send")
@@ -770,6 +819,13 @@ impl Render for Chat {
             .border_color(rgb(0x505050))
             .text_color(rgb(0xeaeaea))
             .track_focus(&self.focus)
+            .on_drop(
+                cx.listener(|chat, paths: &gpui::ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    chat.focus.focus(window);
+                    chat.drop_files(paths.paths().to_vec(), cx);
+                }),
+            )
             .on_key_down(cx.listener(Self::key_down))
             .child(
                 div()
@@ -782,21 +838,29 @@ impl Render for Chat {
                     .border_color(rgb(0x383838))
                     .child(format!("{} Chat", self.provider.label())),
             )
+            .when_some(self.controls.as_ref(), |panel, bar| {
+                panel.child(self.control_bar(bar, cx))
+            })
             .child(history)
             .when(
-                self.question.is_none() && !self.attachments.images.is_empty(),
+                self.question.is_none() && !self.attachments.items.is_empty(),
                 |panel| panel.child(self.attachment_strip(cx)),
             )
-            .when_some(self.error.clone(), |panel, error| {
-                panel.child(
-                    div()
-                        .px(px(9.))
-                        .py(px(4.))
-                        .text_size(px(12.))
-                        .text_color(rgb(0xcfcfcf))
-                        .child(error),
-                )
-            })
+            .when_some(
+                self.error
+                    .clone()
+                    .or_else(|| self.controls.as_ref().and_then(|bar| bar.error.clone())),
+                |panel, error| {
+                    panel.child(
+                        div()
+                            .px(px(9.))
+                            .py(px(4.))
+                            .text_size(px(12.))
+                            .text_color(rgb(0xcfcfcf))
+                            .child(error),
+                    )
+                },
+            )
             .map(|panel| {
                 let panel = if self.question.is_some() {
                     panel.child(self.question_card(window, cx))
@@ -816,7 +880,8 @@ impl Render for Chat {
                             .border_color(rgb(0x444444))
                             .bg(rgb(0x282828))
                             .when(
-                                self.question.is_none() && self.supports_image_input,
+                                self.question.is_none()
+                                    && (self.supports_image_input || self.supports_file_input),
                                 |composer| composer.child(self.attach_button(cx)),
                             )
                             .child(self.editor(window, cx))

@@ -37,6 +37,10 @@ pub(super) fn configure(command: &mut CommandBuilder) -> Option<tempfile::TempDi
 
 #[derive(Default)]
 pub(super) struct ClientLog {
+    recorded: super::settings::Settings,
+    model_observed: bool,
+    permission_observed: bool,
+    startup_model: Option<String>,
     reader: Option<BufReader<File>>,
     home: Option<PathBuf>,
     message_id: Option<String>,
@@ -56,6 +60,30 @@ pub(super) struct ClientLog {
 }
 
 impl ClientLog {
+    pub(super) fn settings(
+        &self,
+        rollout: &super::settings::Settings,
+    ) -> super::settings::Settings {
+        if self.mixed_writers {
+            return Default::default();
+        }
+        let mut settings = if self.switched && self.bound.is_none() {
+            // A reset can precede the new rollout. The old one may still be open.
+            Default::default()
+        } else {
+            rollout.clone()
+        };
+        if self.model_observed {
+            settings.model.clone_from(&self.recorded.model);
+        } else if settings.model.is_none() {
+            settings.model.clone_from(&self.startup_model);
+        }
+        if self.permission_observed {
+            settings.permission.clone_from(&self.recorded.permission);
+        }
+        settings
+    }
+
     pub(super) fn thread_started(&self) -> bool {
         self.thread_started && !self.mixed_writers
     }
@@ -124,6 +152,14 @@ impl ClientLog {
             if !self.discard {
                 if let Ok(row) = serde_json::from_slice::<Value>(&self.partial) {
                     if row["kind"] == "session_start" {
+                        self.model_observed = false;
+                        self.permission_observed = false;
+                        self.startup_model = self
+                            .resumed
+                            .is_none()
+                            .then(|| super::settings::Settings::startup(&row).model)
+                            .flatten();
+                        self.recorded = Default::default();
                         // More than one TUI opened the inherited filename before
                         // it could be claimed. Never bind from mixed writers.
                         self.mixed_writers |= self.seen_start;
@@ -136,13 +172,31 @@ impl ClientLog {
                         && row["variant"] == "StartupThreadStarted"
                     {
                         self.thread_started = true;
+                    } else if row["kind"] == "op"
+                        && row["dir"] == "from_tui"
+                        && row["payload"]["OverrideTurnContext"].is_object()
+                    {
+                        let patch = &row["payload"]["OverrideTurnContext"];
+                        self.model_observed |= !patch["model"].is_null();
+                        self.permission_observed |= super::settings::has_permission_fields(patch);
+                        self.recorded.apply_override(patch);
                     } else if let Some(id) = row
                         .pointer("/payload/UserTurn/client_user_message_id")
                         .and_then(Value::as_str)
                     {
+                        if row["dir"] == "from_tui" && row["kind"] == "op" {
+                            self.recorded =
+                                super::settings::Settings::turn(&row["payload"]["UserTurn"]);
+                            self.model_observed = self.recorded.model.is_some();
+                            self.permission_observed = self.recorded.permission.is_some();
+                        }
                         self.message_id = Some(id.to_owned());
                         self.bound = None;
                     } else if switches_thread(&row) {
+                        self.recorded = Default::default();
+                        self.startup_model = None;
+                        self.model_observed = false;
+                        self.permission_observed = false;
                         if row["kind"] == "new_session" {
                             self.switches += 1;
                             self.waiting_for_reset = true;
@@ -339,6 +393,40 @@ mod tests {
         .unwrap();
         log.poll(root.path(), process, &owned);
         assert!(log.thread_started());
+    }
+
+    #[test]
+    fn session_settings_follow_only_this_tui_and_reset_at_thread_switch() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(EVENTS);
+        let mut writer = File::create(&path).unwrap();
+        let process = Process {
+            pid: 12,
+            started: 1,
+        };
+        let mut recorder = ClientLog::default();
+        let mut record = |row: Value| {
+            writeln!(writer, "{row}").unwrap();
+            recorder.poll(root.path(), process, std::slice::from_ref(&path));
+            recorder.settings(&Default::default())
+        };
+        let start = record(json!({"dir":"meta", "kind":"session_start", "model":"cli-model"}));
+        assert_eq!(start.model.as_deref(), Some("cli-model"));
+        assert_eq!(start.permission, None);
+        let busy = record(
+            json!({"dir":"from_tui", "kind":"op", "payload":{"UserTurn":{"model":"turn-model", "client_user_message_id":"turn1", "active_permission_profile":{"id":":workspace"}, "approval_policy":"on-request", "approvals_reviewer":"user"}}}),
+        );
+        assert_eq!(busy.model.as_deref(), Some("turn-model"));
+        assert_eq!(busy.permission.as_deref(), Some("Ask for approval"));
+        let revised = record(
+            json!({"dir":"from_tui", "kind":"op", "payload":{"OverrideTurnContext":{"model":"new-model"}}}),
+        );
+        assert_eq!(revised.model.as_deref(), Some("new-model"));
+        assert_eq!(revised.permission, busy.permission);
+        assert_eq!(
+            record(json!({"dir":"to_tui","kind":"new_session"})),
+            Default::default()
+        );
     }
 
     #[test]

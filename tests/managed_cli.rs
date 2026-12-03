@@ -26,6 +26,19 @@ fn managed_commands_validate_inputs_without_starting_the_desktop_or_server() {
             "invalid_model",
         ),
         (vec!["run", "--agent", "other"], "invalid_arguments"),
+        (
+            vec!["run", "--agent", "codex", "--file", "missing"],
+            "invalid_attachment",
+        ),
+        (
+            vec!["run", "--agent", "claude", "--file", "."],
+            "invalid_attachment",
+        ),
+        (
+            vec!["set", "id", "--model", "a", "--permission-mode", "default"],
+            "invalid_arguments",
+        ),
+        (vec!["approve", "id", "--request", "r"], "invalid_arguments"),
         (vec!["send"], "invalid_arguments"),
         (vec!["status", "../default"], "session_not_found"),
         (vec!["stop", "agent-000000000000"], "session_not_found"),
@@ -36,7 +49,7 @@ fn managed_commands_validate_inputs_without_starting_the_desktop_or_server() {
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["error"]["code"], code, "{args:?}");
     }
-    for name in ["run", "send", "status", "stop"] {
+    for name in ["run", "send", "status", "stop", "options", "set", "approve"] {
         let output = call(&[name, "--help"]);
         assert!(output.status.success());
         assert!(String::from_utf8(output.stdout)

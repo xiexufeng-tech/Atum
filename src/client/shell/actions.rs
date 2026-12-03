@@ -513,6 +513,17 @@ impl ClientShellState {
         {
             return (false, Vec::new());
         }
+        if let PendingEndpointKind::ChatControl {
+            target,
+            open,
+            approval,
+        } = pending.kind
+        {
+            return (
+                self.complete_chat_control(&target, open, approval, result),
+                Vec::new(),
+            );
+        }
         if let PendingEndpointKind::PaneLinkResolve { target } = pending.kind {
             return self.complete_link_hover(target, result);
         }
@@ -567,6 +578,7 @@ impl ClientShellState {
             }
         }
         match pending.kind {
+            PendingEndpointKind::ChatControl { .. } => unreachable!("handled above"),
             PendingEndpointKind::Generic => {}
             PendingEndpointKind::PaneLinkResolve { .. } => unreachable!("handled above"),
             PendingEndpointKind::ProductAnnouncementDismiss { version, id } => {

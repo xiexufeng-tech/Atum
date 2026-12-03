@@ -36,7 +36,11 @@ pub(crate) fn stage(
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         };
-        file.write_all(data)?;
+        if let Err(error) = file.write_all(data) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
         return Ok(StagedClipboardImage {
             paste_text: path.to_string_lossy().into_owned(),
             path,
@@ -47,6 +51,22 @@ pub(crate) fn stage(
         io::ErrorKind::AlreadyExists,
         "failed to allocate unique clipboard image staging path",
     ))
+}
+
+/// One private directory per upload preserves identical basenames in a mixed turn.
+pub(crate) fn stage_chat_file(name: &str, bytes: &[u8]) -> io::Result<tempfile::TempDir> {
+    crate::protocol::validate_attachment_name(name)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let root = ensure_staging_dir()?;
+    cleanup_stale(&root);
+    let dir = tempfile::Builder::new()
+        .prefix("chat-file-")
+        .tempdir_in(root)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    restrict_file_options(&mut options);
+    options.open(dir.path().join(name))?.write_all(bytes)?;
+    Ok(dir)
 }
 
 pub(crate) fn remove_files(paths: Vec<PathBuf>) {
@@ -82,7 +102,17 @@ pub(crate) fn staging_dir() -> PathBuf {
 fn ensure_staging_dir() -> io::Result<PathBuf> {
     let dir = staging_dir();
     fs::create_dir_all(&dir)?;
-    let metadata = fs::metadata(&dir)?;
+    let metadata = fs::symlink_metadata(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unexpected staging directory owner",
+            ));
+        }
+    }
     if !metadata.is_dir() {
         return Err(io::Error::other(format!(
             "clipboard image staging path is not a directory: {}",
@@ -128,7 +158,16 @@ fn cleanup_stale(dir: &Path) {
             continue;
         };
         if modified.elapsed().unwrap_or_default() > STAGED_CLIPBOARD_IMAGE_MAX_AGE {
-            let _ = fs::remove_file(path);
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("chat-file-")
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                let _ = fs::remove_dir_all(path);
+            } else {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }

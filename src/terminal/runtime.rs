@@ -619,6 +619,44 @@ impl TerminalRuntime {
         self.0.answer_codex_question(binding, answer)
     }
 
+    pub(crate) fn native_memory(
+        &self,
+        identity: &str,
+    ) -> std::cell::RefMut<'_, crate::pane::native_control::Memory> {
+        self.0.native_memory(identity)
+    }
+    pub(crate) fn native_binding_for(
+        &self,
+        provider: crate::codex_transcript::ChatProvider,
+        pid: u32,
+        started: u64,
+    ) -> Option<String> {
+        self.0.native_binding_for(provider, pid, started)
+    }
+    pub(crate) fn native_binding(&self) -> Option<String> {
+        self.0.native_binding()
+    }
+    pub(crate) fn has_native_approval(&self) -> bool {
+        let Some(binding) = self.native_binding() else {
+            return false;
+        };
+        let provider = crate::codex_transcript::ChatProvider::from_binding(&binding);
+        self.native_frame()
+            .is_some_and(|frame| frame.approval(provider, &binding).is_some())
+    }
+
+    pub(crate) fn native_frame(&self) -> Option<crate::pane::native_control::NativeFrame> {
+        self.0.native_frame()
+    }
+
+    pub(crate) fn native_write(
+        &self,
+        frame: &crate::pane::native_control::NativeFrame,
+        bytes: Vec<u8>,
+    ) -> Result<(), &'static str> {
+        self.0.native_write(frame, bytes)
+    }
+
     pub(crate) fn chat_input_time(&self) -> Option<std::time::Instant> {
         self.0.chat_input_time()
     }
@@ -639,6 +677,10 @@ impl TerminalRuntime {
 
     pub(crate) fn agent_inspection(&self) -> Option<crate::codex_transcript::Inspection> {
         self.0.agent_inspection()
+    }
+
+    pub(crate) fn codex_recorded_settings(&self) -> (Option<String>, Option<String>) {
+        self.0.codex_recorded_settings()
     }
 
     pub(crate) fn chat_submitted(&self, binding: &str) {

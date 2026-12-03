@@ -101,6 +101,7 @@ pub fn run_server() -> io::Result<()> {
             Err(err) => return Err(err),
         };
 
+        server.managed_session = managed;
         info!(
             api_socket = %api::socket_path().display(),
             client_socket = %client_socket_path().display(),

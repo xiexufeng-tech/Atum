@@ -121,7 +121,11 @@ fn agy_attachment_count(
     let prompt = Row::read(terminal, y)?;
     let rule = |row: Row| row.text.chars().eq(std::iter::repeat_n('─', width));
     if prompt.indent != Some(0)
-        || prompt.text != ">"
+        || !matches!(
+            prompt.text.as_str(),
+            ">" | "> Accept-edits mode: file edits auto-approved (shift+tab to cycle)"
+                | "> Plan mode: research & plan only (shift+tab to cycle)"
+        )
         || !rule(Row::read(terminal, y.checked_sub(1)?)?)
         || !rule(Row::read(terminal, y + 1)?)
         || !Row::read(terminal, y + 2)?
@@ -136,7 +140,7 @@ fn agy_attachment_count(
     let mut row = Row::read(terminal, index)?;
     if row.text == "(ctrl+o to collapse)" {
         // Expanded lists have one numbered row per attachment.
-        for _ in 0..=crate::protocol::MAX_CHAT_IMAGES {
+        for _ in 0..=crate::protocol::MAX_CHAT_ATTACHMENTS {
             index = index.checked_sub(1)?;
             row = Row::read(terminal, index)?;
             if row.text.starts_with("▾ 📎 ") {

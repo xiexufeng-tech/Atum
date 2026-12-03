@@ -76,7 +76,9 @@ use crate::server::terminal_attach::paste_payload_for_runtime;
 
 mod bootstrap;
 mod chat_images;
+mod managed_files;
 pub(crate) use chat_images::PendingChatImages;
+pub(crate) use managed_files::FilePrompt;
 mod client_views;
 mod endpoint_requests;
 mod lifecycle;
@@ -223,6 +225,7 @@ pub struct HeadlessServer {
     sent_window_title: Option<(u64, Option<String>)>,
     /// Window title set through `client.window_title.set`. While present it wins
     /// over the configured `ui.window_title` until the API clears it again.
+    managed_session: bool,
     api_window_title: Option<String>,
     /// Server-owned keybindings, restored when foreground clients use server mode.
     server_keybindings: crate::config::LiveKeybindConfig,
@@ -377,6 +380,7 @@ impl HeadlessServer {
                     .as_nanos()
             ),
             sent_window_title: None,
+            managed_session: false,
             api_window_title: None,
             server_keybindings,
             server_config_diagnostic,
@@ -1238,8 +1242,12 @@ impl HeadlessServer {
             .parse_pane_id(&request.pane_id)
             .and_then(|(ws, id)| self.app.state.workspaces[ws].terminal_id(id))
             .and_then(|id| self.app.state.terminals.get(id))
-            .is_some_and(|terminal| terminal.state == crate::detect::AgentState::Blocked);
+            .is_some_and(|terminal| {
+                terminal.state == crate::detect::AgentState::Blocked
+                    || self.app.control_pending(terminal.id.as_str())
+            });
         if blocked
+            || runtime.has_native_approval()
             || !runtime.chat_composer_empty(crate::codex_transcript::ChatProvider::from_binding(
                 &request.binding,
             ))
@@ -2467,6 +2475,10 @@ impl HeadlessServer {
                 }
                 false
             }
+            ServerEvent::ManagedFilePrompt { job, pending } => {
+                self.advance_managed_file_prompt(*job, pending);
+                false
+            }
             ServerEvent::PollChatImages {
                 client_id,
                 request,
@@ -3151,6 +3163,22 @@ impl HeadlessServer {
             .unwrap_or_else(|_| "{}".to_owned());
             let _ = msg.respond_to.send(response);
             return changed;
+        }
+        if let api::schema::Method::AgentPromptFiles(params) = msg.request.method {
+            self.start_managed_file_prompt(msg.request.id, params, msg.respond_to);
+            return true;
+        }
+        if matches!(
+            msg.request.method,
+            api::schema::Method::AgentControlStatus(_)
+                | api::schema::Method::AgentControlOptions(_)
+                | api::schema::Method::AgentControlSet(_)
+                | api::schema::Method::AgentControlApprove(_)
+        ) {
+            return self
+                .app
+                .handle_deferred_control_api_request(msg.request, msg.respond_to)
+                | changed;
         }
         let alt_screen_read_spec = self.alt_screen_read_spec(&msg.request);
         if matches!(

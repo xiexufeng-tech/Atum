@@ -10,6 +10,7 @@ mod daemon;
 mod files;
 mod resume;
 mod rollout;
+mod settings;
 pub(crate) use rollout::fit_previews;
 
 use std::path::PathBuf;
@@ -99,10 +100,14 @@ pub(crate) struct ChatQuestion {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CodexChat {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) control: Option<crate::api::schema::AgentControlState>,
     #[serde(default)]
     pub(crate) thinking: bool,
     #[serde(default)]
     pub(crate) supports_image_input: bool,
+    #[serde(default)]
+    pub(crate) supports_file_input: bool,
     #[serde(default)]
     pub(crate) provider: ChatProvider,
     pub(crate) binding: String,
@@ -189,6 +194,7 @@ pub(crate) struct Inspection {
 }
 
 struct Live {
+    codex_settings: settings::Settings,
     codex_thread_started: bool,
     session_id: Option<String>,
     last_reply: Option<crate::api::schema::AgentCompletedReply>,
@@ -338,6 +344,7 @@ impl Monitor {
             };
             let binding = provider.binding(state.binding.bind(process, None));
             state.live = Some(Live {
+                codex_settings: Default::default(),
                 codex_thread_started: false,
                 session_id: None,
                 last_reply: None,
@@ -353,8 +360,10 @@ impl Monitor {
                 question_page: QuestionPage::default(),
                 question_cursor: None,
                 chat: CodexChat {
+                    control: None,
                     thinking: false,
                     supports_image_input: true,
+                    supports_file_input: true,
                     provider,
                     binding,
                     messages: Vec::new(),
@@ -405,6 +414,27 @@ impl Monitor {
                 live.chat.thinking = true;
             }
         }
+    }
+
+    pub(crate) fn binding_for_process(
+        &self,
+        provider: ChatProvider,
+        pid: u32,
+        started: u64,
+    ) -> Option<String> {
+        let state = self.0.lock().ok()?;
+        let live = state.live.as_ref()?;
+        (live.chat.provider == provider && live.process == Process { pid, started })
+            .then(|| live.chat.binding.clone())
+    }
+
+    pub(crate) fn current_binding(&self) -> Option<String> {
+        self.0
+            .lock()
+            .ok()?
+            .live
+            .as_ref()
+            .map(|live| live.chat.binding.clone())
     }
 
     pub(crate) fn snapshot(&self) -> Option<(CodexChat, TurnPreview, Vec<ChatQuestion>)> {
@@ -474,6 +504,21 @@ impl Monitor {
         }
         page.submitted = submitted;
         true
+    }
+
+    pub(crate) fn codex_recorded_settings(&self) -> (Option<String>, Option<String>) {
+        let state = self.0.lock().unwrap();
+        let Some(live) = state
+            .live
+            .as_ref()
+            .filter(|live| live.ready && live.chat.provider == ChatProvider::Codex)
+        else {
+            return (None, None);
+        };
+        (
+            live.codex_settings.model.clone(),
+            live.codex_settings.permission.clone(),
+        )
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -644,6 +689,9 @@ async fn follow(
             let live = state.live.as_mut().unwrap();
             live.ready = ready;
             live.codex_thread_started = log.thread_started();
+            let settings = log.settings(&reader.settings);
+            let settings_changed = settings != live.codex_settings;
+            live.codex_settings = settings;
             live.update_reply(reader.id(), reader.last_reply.as_ref(), pending);
             live.question_cursor = reader.question_cursor();
             let rebound = binding
@@ -667,7 +715,7 @@ async fn follow(
                     live.question_page.current = None;
                 }
             }
-            if changed || switched || refresh_preview || turn_changed {
+            if changed || switched || refresh_preview || turn_changed || settings_changed {
                 dirty.request_generic();
                 wake.notify_one();
             }
@@ -756,13 +804,16 @@ mod tests {
     fn test_live() -> Live {
         let job = tokio::spawn(std::future::pending::<()>());
         Live {
+            codex_settings: Default::default(),
             codex_thread_started: false,
             session_id: None,
             last_reply: None,
             process: Process { pid: 1, started: 1 },
             chat: CodexChat {
+                control: None,
                 thinking: false,
                 supports_image_input: true,
+                supports_file_input: true,
                 provider: ChatProvider::Codex,
                 binding: "current".into(),
                 messages: Vec::new(),

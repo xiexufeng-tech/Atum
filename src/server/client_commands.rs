@@ -258,6 +258,23 @@ mod tests {
         );
 
         assert_eq!(
+            actual.remove("agent.control.status").as_deref(),
+            Some("6e946fe2cbfa943d7c9f8b6072e4c6520f244a0554b3035ebea99ff392b4d953")
+        );
+        assert_eq!(
+            actual.remove("agent.control.options").as_deref(),
+            Some("ae2c350e3c546a043c4fb5f0ab8015daed5238331ae3eb4c65ade13cc3c2aafc")
+        );
+        assert_eq!(
+            actual.remove("agent.control.set").as_deref(),
+            Some("b515ea5452aa614aa282a83c7519ad04e289abe5ce51b20c05574e3c6d2b1982")
+        );
+        assert_eq!(
+            actual.remove("agent.control.approve").as_deref(),
+            Some("360c3f5690f8ed8fb7ab262c855de7d1f08622fc5bb0e290a5f5fde503b96617")
+        );
+
+        assert_eq!(
             actual, expected,
             "an existing endpoint method changed shape; add load-bearing behavior as a new advertised method or explicitly gate new fields"
         );

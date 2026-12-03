@@ -4,8 +4,10 @@ use crate::codex_transcript::{ChatMessage, ChatRole, CodexChat};
 fn projected() -> ClientShellSnapshot {
     let mut projection = snapshot();
     projection.panes[0].codex_chat = Some(CodexChat {
+        control: None,
         provider: crate::codex_transcript::ChatProvider::Codex,
         supports_image_input: true,
+        supports_file_input: true,
         binding: "session-a".into(),
         thinking: false,
         question: None,
@@ -304,7 +306,7 @@ fn chat_history_previews_both_roles_and_backspace_removes_the_last_draft_image()
 }
 
 #[test]
-fn remote_chat_imports_local_bracketed_image_drop_without_sending_a_pty_event() {
+fn remote_chat_sends_mixed_local_file_contents_without_client_paths_or_pty_events() {
     let mut state = state();
     let profile = SavedSshEndpoint {
         id: crate::client::endpoint::ProfileId::generate(),
@@ -333,9 +335,23 @@ fn remote_chat_imports_local_bracketed_image_drop_without_sending_a_pty_event() 
     let bytes = format!("\x1b[200~'{}'\x1b[201~", path.display());
     let paste = state.handle_input_bytes(bytes.as_bytes());
     assert!(paste.repaint && paste.requests.is_empty());
+    let notes = dir.path().join("本地 notes.txt");
+    std::fs::write(&notes, b"local-only contents").unwrap();
+    let bytes = format!("\x1b[200~'{}'\x1b[201~", notes.display());
+    let paste = state.handle_input_bytes(bytes.as_bytes());
+    assert!(paste.repaint && paste.requests.is_empty());
     let sent = submit_request(&mut state);
     assert!(sent.text.is_empty());
-    assert_eq!(sent.images.len(), 1);
+    assert_eq!(sent.images.len(), 2);
+    assert_eq!(sent.images[1].name, "本地 notes.txt");
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    assert_eq!(
+        STANDARD.decode(&sent.images[1].data_base64).unwrap(),
+        b"local-only contents"
+    );
+    assert!(!serde_json::to_string(&sent)
+        .unwrap()
+        .contains(dir.path().to_str().unwrap()));
 }
 
 #[test]
@@ -691,4 +707,200 @@ fn claude_native_rows_route_clicks_to_the_current_question() {
             assert_eq!(answer_request(&click).option, index);
         }
     }
+}
+
+fn control_state() -> crate::api::schema::AgentControlState {
+    crate::api::schema::AgentControlState {
+        provider: "codex".into(),
+        model: Some("model-a".into()),
+        permission: Some("ask".into()),
+        menu: None,
+        approval: None,
+    }
+}
+
+fn control_menu(token: &str) -> crate::api::schema::AgentControlMenu {
+    use crate::api::schema::{AgentControlMenu, AgentControlOption};
+    AgentControlMenu {
+        token: token.into(),
+        title: "选择".into(),
+        description: Some("操作详情".into()),
+        scope: Some("当前工作区".into()),
+        options: ["a", "b"]
+            .iter()
+            .enumerate()
+            .map(|(index, &value)| AgentControlOption {
+                value: value.into(),
+                label: value.into(),
+                description: None,
+                selected: index == 0,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn chat_controls_set_bound_model_and_permission_without_submitting_the_draft() {
+    use crate::api::schema::{AgentControlKind, Method, ResponseResult};
+    let mut state = state();
+    let mut projection = projected();
+    projection.panes[0].codex_chat.as_mut().unwrap().control = Some(control_state());
+    state.set_snapshot(Box::new(projection.clone()));
+    state.compose(106, 20).unwrap();
+    key(&mut state, KeyCode::F(6));
+    state.handle_raw_events(vec![RawInputEvent::Paste("草稿".into())]);
+    for (function, kind) in [
+        (7, AgentControlKind::Model),
+        (8, AgentControlKind::Permission),
+    ] {
+        let open = key(&mut state, KeyCode::F(function));
+        let [ClientShellAction::Endpoint { request, .. }] = open.actions.as_slice() else {
+            panic!("expected options request")
+        };
+        assert!(matches!(&request.method, Method::AgentControlOptions(p)
+            if p.kind == kind && p.binding.as_deref() == Some("session-a") && p.target == "pane_1"));
+        assert!(key(&mut state, KeyCode::Enter).requests.is_empty());
+        let result = ResponseResult::AgentControl {
+            control: crate::api::schema::AgentControlState {
+                menu: Some(control_menu("options-1")),
+                ..control_state()
+            },
+        };
+        assert!(
+            state
+                .handle_endpoint_result(&projection.boot_id, &request.id, Ok(result))
+                .0
+        );
+        state.compose(106, 20).unwrap();
+        let panel = state.desktop_chat_panels(106, 20).remove(0);
+        let prompt = panel.question.unwrap();
+        assert!(prompt.options[0].label.ends_with("当前"));
+        assert_eq!(prompt.options.last().unwrap().label, "取消");
+        key(&mut state, KeyCode::Down);
+        let apply = key(&mut state, KeyCode::Enter);
+        assert!(apply.requests.is_empty());
+        let [ClientShellAction::Endpoint { request, .. }] = apply.actions.as_slice() else {
+            panic!("expected set request")
+        };
+        assert!(matches!(&request.method, Method::AgentControlSet(p)
+            if p.kind == kind && p.token == "options-1" && p.value == "b" && p.binding.as_deref() == Some("session-a")));
+        assert!(key(&mut state, KeyCode::Enter).actions.is_empty());
+        state.handle_endpoint_result(
+            &projection.boot_id,
+            &request.id,
+            Ok(ResponseResult::AgentControl {
+                control: control_state(),
+            }),
+        );
+        state.compose(106, 20).unwrap();
+    }
+    assert_eq!(submit_request(&mut state).text, "草稿");
+}
+
+#[test]
+fn chat_approval_uses_the_current_native_token_and_scope_in_both_views() {
+    use crate::api::schema::Method;
+    use crate::client::chat_controls::ChatControlAction;
+    let mut state = state();
+    let mut projection = projected();
+    let chat = projection.panes[0].codex_chat.as_mut().unwrap();
+    chat.control = Some(crate::api::schema::AgentControlState {
+        approval: Some(control_menu("approval-1")),
+        ..control_state()
+    });
+    state.set_snapshot(Box::new(projection.clone()));
+    state.compose(106, 20).unwrap();
+    let p = state.desktop_chat_panels(106, 20).remove(0);
+    let q = p.question.unwrap();
+    assert_eq!(q.header, "等待审批");
+    assert!(q.question.contains("当前工作区"));
+    assert_eq!(q.options.len(), 2);
+    let mut outcome = ClientShellInput::default();
+    key(&mut state, KeyCode::F(6));
+    assert!(key(&mut state, KeyCode::Enter).actions.is_empty());
+    let first_id = q.id;
+    projection.panes[0]
+        .codex_chat
+        .as_mut()
+        .unwrap()
+        .control
+        .as_mut()
+        .unwrap()
+        .approval = Some(control_menu("approval-2"));
+    state.set_snapshot(Box::new(projection));
+    state.compose(106, 20).unwrap();
+    state.desktop_chat_control(
+        p.pane_id.clone(),
+        p.binding.clone(),
+        ChatControlAction::Choose {
+            id: first_id,
+            index: 0,
+        },
+        &mut outcome,
+    );
+    assert!(outcome.actions.is_empty());
+    let second = state
+        .desktop_chat_panels(106, 20)
+        .remove(0)
+        .question
+        .unwrap();
+    state.desktop_chat_control(
+        p.pane_id,
+        p.binding,
+        ChatControlAction::Choose {
+            id: second.id,
+            index: 1,
+        },
+        &mut outcome,
+    );
+    let [ClientShellAction::Endpoint { request, .. }] = outcome.actions.as_slice() else {
+        panic!("expected approval request")
+    };
+    assert!(matches!(&request.method, Method::AgentControlApprove(p)
+        if p.token == "approval-2" && p.value == "b" && p.binding.as_deref() == Some("session-a")));
+}
+
+#[test]
+fn plus_opens_path_input_and_mixed_drafts_remove_the_selected_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = dir.path().join("notes.txt");
+    let png = dir.path().join("image.png");
+    std::fs::write(&text, b"notes").unwrap();
+    std::fs::write(&png, red_png()).unwrap();
+
+    let mut state = state();
+    key(&mut state, KeyCode::F(6));
+    key(&mut state, KeyCode::Char('+'));
+    let frame = frame_rows(&state.compose(106, 20).unwrap()).join("\n");
+    assert!(frame.replace(' ', "").contains("文件路径"));
+    state.handle_raw_events(vec![RawInputEvent::Paste(
+        text.to_string_lossy().into_owned(),
+    )]);
+    assert!(key(&mut state, KeyCode::Enter).requests.is_empty());
+    let frame = frame_rows(&state.compose(106, 20).unwrap()).join("\n");
+    assert!(frame.contains("notes.txt"));
+    assert!(frame.contains("5 B"));
+    state.handle_raw_events(vec![RawInputEvent::Paste(
+        png.to_string_lossy().into_owned(),
+    )]);
+    let mixed = submit_request(&mut state);
+    assert_eq!(mixed.images.len(), 2);
+    assert!(
+        matches!(mixed.to_message(), ClientMessage::EndpointControl {kind, ..} if kind == crate::protocol::CHAT_ATTACHMENT_SUBMIT)
+    );
+    assert_eq!(mixed.images[0].name, "notes.txt");
+    assert_eq!(
+        mixed.images[1].kind,
+        crate::protocol::ChatAttachmentKind::Image
+    );
+    assert!(state.codex_chat_submit_result(&mixed, Some("retry")));
+    state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
+        KeyCode::Char('1'),
+        KeyModifiers::ALT,
+    ))]);
+    let retry = submit_request(&mut state);
+    assert_eq!(retry.images, mixed.images[1..]);
+    assert!(
+        matches!(retry.to_message(), ClientMessage::EndpointControl {kind, ..} if kind == crate::protocol::CHAT_IMAGE_SUBMIT)
+    );
 }

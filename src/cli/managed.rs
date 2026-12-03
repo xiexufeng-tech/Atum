@@ -30,11 +30,28 @@ impl From<io::Error> for Error {
 }
 
 pub(crate) fn is_command(name: &str) -> bool {
-    matches!(name, "run" | "send" | "status" | "stop")
+    matches!(
+        name,
+        "run" | "send" | "status" | "stop" | "options" | "set" | "approve"
+    )
 }
 
-pub(super) fn commands() -> [Command; 4] {
+pub(super) fn commands() -> [Command; 7] {
     let id = || Arg::new("id").value_name("SESSION_ID").required(true);
+    let model = || Arg::new("model").long("model").value_name("MODEL");
+    let permission = || {
+        Arg::new("permission-mode")
+            .long("permission-mode")
+            .value_name("MODE")
+    };
+    let files = || {
+        Arg::new("file")
+            .long("file")
+            .value_name("PATH")
+            .action(clap::ArgAction::Append)
+            .value_hint(clap::ValueHint::FilePath)
+            .help("Attach a copy of this local file (repeatable)")
+    };
     [
         Command::new("run")
             .about("Start a background coding session and return its ID as JSON")
@@ -51,12 +68,9 @@ pub(super) fn commands() -> [Command; 4] {
                     .default_value(".")
                     .value_hint(clap::ValueHint::DirPath),
             )
-            .arg(
-                Arg::new("model")
-                    .long("model")
-                    .value_name("MODEL")
-                    .help("Use this model for the session"),
-            )
+            .arg(model())
+            .arg(permission())
+            .arg(files())
             .arg(
                 Arg::new("text")
                     .value_name("PROMPT")
@@ -65,7 +79,40 @@ pub(super) fn commands() -> [Command; 4] {
         Command::new("send")
             .about("Submit a message to an idle background session")
             .arg(id())
-            .arg(Arg::new("text").value_name("TEXT").required(true)),
+            .arg(files())
+            .arg(
+                Arg::new("text")
+                    .value_name("TEXT")
+                    .required_unless_present("file"),
+            ),
+        Command::new("options")
+            .about("List native models and permission modes")
+            .arg(id()),
+        Command::new("set")
+            .about("Change one setting in a running session")
+            .arg(id())
+            .arg(model())
+            .arg(permission())
+            .group(
+                clap::ArgGroup::new("setting")
+                    .args(["model", "permission-mode"])
+                    .required(true),
+            ),
+        Command::new("approve")
+            .about("Answer the current native approval request")
+            .arg(id())
+            .arg(
+                Arg::new("request")
+                    .long("request")
+                    .value_name("REQUEST_ID")
+                    .required(true),
+            )
+            .arg(
+                Arg::new("choice")
+                    .long("choice")
+                    .value_name("CHOICE_ID")
+                    .required(true),
+            ),
         Command::new("status")
             .about("Get the session state and most recent complete reply as JSON")
             .arg(id()),
@@ -129,14 +176,8 @@ fn execute(name: &str, args: &ArgMatches) -> Result<Value, Error> {
     let arg = |key| args.get_one::<String>(key).map(String::as_str);
     let id = arg("id").expect("required session ID");
     let mut session = runtime::Session::open(id)?;
-    if name == "send" {
-        let text = arg("text").expect("required message");
-        validate_text(text)?;
-        if session.is_stopped() || !session.running()? {
-            return Err(Error::new("stopped", "This agent session has stopped"));
-        }
-        ops::send(&mut session, text)?;
-        return Ok(json!({"ok": true, "session_id": id}));
+    if !matches!(name, "status" | "stop") && (session.is_stopped() || !session.running()?) {
+        return Err(Error::new("stopped", "This agent session has stopped"));
     }
     if name == "stop" {
         if !session.is_stopped() && session.running()? {
@@ -147,7 +188,54 @@ fn execute(name: &str, args: &ArgMatches) -> Result<Value, Error> {
         session.stop()?;
         return Ok(json!({"ok": true, "session_id": id, "state": "stopped"}));
     }
-    status(&mut session)
+    let mut reply = match name {
+        "options" => ops::options(&session)?,
+        "set" => ops::set(&session, arg("model"), arg("permission-mode"))?,
+        "approve" => ops::approve(&session, arg("request").unwrap(), arg("choice").unwrap())?,
+        "send" => {
+            let paths = attachment_paths(args)?;
+            let text = arg("text").unwrap_or_default();
+            if paths.is_empty() {
+                validate_text(text)?;
+            }
+            ops::send_message(&mut session, text, paths)?;
+            json!({})
+        }
+        "status" => return status(&mut session),
+        _ => unreachable!(),
+    };
+    reply["ok"] = json!(true);
+    reply["session_id"] = json!(id);
+    Ok(reply)
+}
+
+fn attachment_paths(args: &ArgMatches) -> Result<Vec<PathBuf>, Error> {
+    let paths = args
+        .get_many::<String>("file")
+        .into_iter()
+        .flatten()
+        .map(std::path::absolute)
+        .collect::<Result<Vec<_>, _>>()?;
+    if paths.len() > crate::protocol::MAX_CHAT_ATTACHMENTS {
+        return Err(Error::new(
+            "invalid_attachment",
+            "A message accepts at most four attachments",
+        ));
+    }
+    let mut total = 0_u64;
+    for path in &paths {
+        let metadata = path.metadata().map_err(|err| {
+            Error::new("invalid_attachment", format!("{}: {err}", path.display()))
+        })?;
+        total = total.saturating_add(metadata.len());
+        if !metadata.is_file() || total > crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD as u64 {
+            return Err(Error::new(
+                "invalid_attachment",
+                "Attachments must be regular files totaling at most 16 MiB",
+            ));
+        }
+    }
+    Ok(paths)
 }
 
 fn run(args: &ArgMatches) -> Result<Value, Error> {
@@ -155,7 +243,8 @@ fn run(args: &ArgMatches) -> Result<Value, Error> {
     let agent = arg("agent").expect("required agent");
     let cwd = working_directory(arg("cwd").expect("default cwd"))?;
     let prompt = arg("text");
-    if let Some(text) = prompt {
+    let paths = attachment_paths(args)?;
+    if let Some(text) = prompt.filter(|_| paths.is_empty()) {
         validate_text(text)?;
     }
     let model = arg("model");
@@ -165,10 +254,31 @@ fn run(args: &ArgMatches) -> Result<Value, Error> {
             "Model must contain a name without control characters",
         ));
     }
+    if arg("permission-mode")
+        .is_some_and(|value| value.trim().is_empty() || value.chars().any(char::is_control))
+    {
+        return Err(Error::new(
+            "invalid_permission_mode",
+            "Permission mode must be a nonempty name without control characters",
+        ));
+    }
     let mut session = runtime::Session::create(agent, &cwd)?;
-    let started = ops::start(&mut session, agent, &cwd, model).and_then(|()| {
-        if let Some(text) = prompt {
-            ops::send(&mut session, text)?;
+    let mut reply = json!({"ok": true, "session_id": session.id()});
+    let started = ops::start(&mut session, agent, &cwd).and_then(|()| {
+        if model.is_some() {
+            ops::set(&session, model, None)?;
+        }
+        if let Some(mode) = arg("permission-mode") {
+            let result = ops::set(&session, None, Some(mode))?;
+            if !result["approval"].is_null() {
+                reply["state"] = json!("blocked");
+                reply["approval"] = result["approval"].clone();
+                reply["prompt_submitted"] = json!(false);
+                return Ok(());
+            }
+        }
+        if prompt.is_some() || !paths.is_empty() {
+            ops::send_message(&mut session, prompt.unwrap_or_default(), paths)?;
         }
         Ok(())
     });
@@ -182,7 +292,6 @@ fn run(args: &ArgMatches) -> Result<Value, Error> {
         }
         return Err(err);
     }
-    let mut reply = json!({"ok": true, "session_id": session.id()});
     if let Ok(snapshot) = ops::status(&session) {
         if let Some(native) = snapshot["agent_session_id"].as_str() {
             reply["agent_session_id"] = json!(native);

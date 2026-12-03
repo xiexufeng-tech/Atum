@@ -70,10 +70,28 @@ atum agent run --agent claude --cwd ./project --model sonnet "检查当前改动
 id=$(atum agent run --agent codex --cwd . | jq -er '.session_id')
 atum agent send "$id" "解释这个项目的入口"
 atum agent status "$id"
-atum agent stop "$id"
 ```
 
 `send` 在消息提交后返回。`status` 返回 `state` 和 `last_reply`。处理消息时状态为 `working`，需要人工处理时为 `blocked`。第一条完整回复到达前，`last_reply` 为 `null`。运行或发送失败时，命令输出包含 `error.code` 和 `error.message` 的 JSON，并返回非零退出码。收到 `busy` 时，等待当前任务完成后再发送。
+
+用 `--file` 添加本地文件。重复传入该参数可以发送多个文件。路径相对于运行 Atum 命令时的目录解析。`agent options` 返回当前 Agent 可用的模型和权限模式。将选项的 `value` 传给 `agent set` 即可在原会话中切换。
+
+```sh
+atum agent send "$id" --file "./资料/接口说明.md" --file ./example.json "对照这两个文件检查接口"
+atum agent options "$id"
+atum agent set "$id" --model "$model"
+atum agent set "$id" --permission-mode "$mode"
+```
+
+启动时也可传入 `--file`、`--model` 和 `--permission-mode`。遇到原生授权请求时，`agent status` 的 `approval` 包含操作说明、请求标识 `token` 和选项列表。选定允许或拒绝后，把该选项的 `value` 与本次请求标识一起提交。
+
+```sh
+atum agent approve "$id" --request "$token" --choice "$value"
+```
+
+若启动时选择的权限模式需要原生二次确认，`run` 返回会话 ID、`state: "blocked"` 和 `prompt_submitted: false`。答复审批后，用 `send` 发送首条消息及附件。任务完成后，用 `atum agent stop "$id"` 停止会话。
+
+`status` 的 `model` 和 `permission_mode` 是当前会话已报告的值。原生会话尚未报告某项设置时，该字段为 `null`。
 
 省略 `--cwd` 时使用当前目录。省略 `--model` 时使用 Agent 自身的配置。正式版和调试版分别管理各自的会话。
 
@@ -85,13 +103,15 @@ atum agent stop "$id"
 
 点击右侧输入框或按 F6 可以输入消息。按 Enter 发送。使用中文输入法时，先确认候选词，再按 Enter 发送。按 Esc 或 F6 返回左侧终端。左右两侧共用当前窗格的智能体进程。若左侧还有草稿或正在等待审批，Chat 会保留待发消息。两个窗格即使在同一目录工作，也各自绑定自己的会话。
 
-**图片输入和预览。** 在桌面 Chat 输入框中粘贴图片，或点击“图片”选择本地文件。发送前会显示缩略图，可以逐张移除。Codex 和 Claude Code 可以只发图片。agy 收到文字后才会提交附件，发送图片时请附上文字。单条消息最多附带 4 张图片，合计不超过 16 MiB。支持 PNG、JPEG、WebP、GIF 和 BMP。智能体收到原始附件，历史记录显示缩略图。
+**文件附件。** 点击桌面 Chat 输入框的「＋」可选择多个文件。发送前可以检查文件名、大小或图片预览，也可以逐个移除。普通文件以副本发送到 Agent 所在主机，保留原文件名。远端 Agent 也能读取所选副本。每条消息最多附带 4 个文件，合计不超过 16 MiB。PNG、JPEG、WebP、GIF 和 BMP 作为原生图片发送。agy 只收图片时需要附带文字。
 
-在 `atum --terminal` 中，按 F6 聚焦 Chat，再把图片文件拖入或粘贴其绝对路径。也可以按 Ctrl+V 读取本机剪贴板中的图片。输入框为空时，按退格键可移除最后一张附件。终端用彩色字符绘制预览。两种客户端都能预览回复中引用的工作目录内图片。Codex 和 Claude Code 还支持预览智能体生成的图片和工具返回的图片。远程会话的预览由运行智能体的主机生成。
+在 `atum --terminal` 中按 F6 聚焦 Chat。使用「＋」输入文件路径，也可以拖入文件或粘贴绝对路径。Ctrl+V 可以添加剪贴板中的图片。输入框为空时，按退格键移除最后一个附件。
+
+**模型和权限。** 点击「模型」或「权限」查看当前 Agent 提供的选项。终端 Chat 可使用 F7 和 F8。切换会保留当前对话。如果 Agent 同时更新后续会话的默认值，菜单会标出作用范围。遇到逐次审批时，Chat 显示原生请求与选项。可在 Chat 或左侧终端完成审批。
 
 **Claude Code 提问。** Claude Code 调用 `AskUserQuestion` 时，左右两侧会显示同一道题。点击任意一侧的选项即可作答。多选题可以逐项勾选或取消，再选择提交。若出现复核页，确认答案后选择 `Submit answers`。Claude Code 收到整组答案后会继续对话。选择自定义选项可以输入自己的答案。
 
-**Antigravity 提问。** agy 调用 `ask_question` 时，可在 Chat 中选择单项、勾选多项或填写自定义答案。权限审批在左侧终端处理。
+**Antigravity 提问。** agy 调用 `ask_question` 时，可在 Chat 中选择单项、勾选多项或填写自定义答案。
 
 **Codex 提问。** Codex 在计划模式（`/plan`）下可以调用 `request_user_input`。点击任意一侧的选项即可作答。也可以用上下方向键选择，再按 Enter 确认。要用键盘操作右侧 Chat，先按 F6。一组有多道题时，确认后会显示下一题。在左侧按左方向键可以返回上一题。要补充说明，在左侧选中选项，按 Tab 写备注，再按 Enter 提交。
 

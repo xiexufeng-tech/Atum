@@ -35,6 +35,37 @@ impl HeadlessServer {
             self.send_to_client(client_id, message);
             return false;
         }
+        use api::schema::Method;
+        let control_target = match &request.method {
+            Method::AgentControlStatus(p) => Some((&p.target, p.binding.as_deref())),
+            Method::AgentControlOptions(p) => Some((&p.target, p.binding.as_deref())),
+            Method::AgentControlSet(p) => Some((&p.target, p.binding.as_deref())),
+            Method::AgentControlApprove(p) => Some((&p.target, p.binding.as_deref())),
+            _ => None,
+        };
+        if let Some((target, binding)) = control_target {
+            let visible = self
+                .app
+                .parse_pane_id(target)
+                .is_some_and(|(ws, id)| self.shell_client_views_pane(client_id, ws, id));
+            if !visible
+                || binding.is_none_or(str::is_empty)
+                || self.handoff_in_progress
+                || (self.app.state.popup_pane.is_some()
+                    && self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id))
+            {
+                self.send_to_client(
+                    client_id,
+                    crate::server::client_commands::error_message(
+                        boot_id,
+                        request_id,
+                        "stale_binding",
+                        "Chat no longer targets this agent",
+                    ),
+                );
+                return false;
+            }
+        }
         let surface_active = client.shell_surface_active;
         if let api::schema::Method::ClientShellSurfaceSet(params) = &request.method {
             let Some((changed, projection_revision)) =

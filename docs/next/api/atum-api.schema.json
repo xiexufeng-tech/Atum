@@ -1228,6 +1228,131 @@
     },
     "request": {
       "$defs": {
+        "AgentControlApproveParams": {
+          "properties": {
+            "binding": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target": {
+              "type": "string"
+            },
+            "token": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "value",
+            "token"
+          ],
+          "type": "object"
+        },
+        "AgentControlKind": {
+          "enum": [
+            "model",
+            "permission"
+          ],
+          "type": "string"
+        },
+        "AgentControlOptionsParams": {
+          "properties": {
+            "binding": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/schemas/request/$defs/AgentControlKind"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "kind"
+          ],
+          "type": "object"
+        },
+        "AgentControlSetParams": {
+          "properties": {
+            "binding": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/schemas/request/$defs/AgentControlKind"
+            },
+            "target": {
+              "type": "string"
+            },
+            "token": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "kind",
+            "value",
+            "token"
+          ],
+          "type": "object"
+        },
+        "AgentControlTarget": {
+          "properties": {
+            "binding": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
+        },
+        "AgentPromptFilesParams": {
+          "properties": {
+            "paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "target": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "text",
+            "paths"
+          ],
+          "type": "object"
+        },
         "AgentPromptParams": {
           "properties": {
             "target": {
@@ -5244,6 +5369,70 @@
         {
           "properties": {
             "method": {
+              "const": "agent.control.status",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentControlTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.control.options",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentControlOptionsParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.control.set",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentControlSetParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.control.approve",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentControlApproveParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "agent.list",
               "type": "string"
             },
@@ -5441,6 +5630,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentPromptParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.prompt_files",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentPromptFilesParams"
             }
           },
           "required": [
@@ -6585,6 +6790,108 @@
           "required": [
             "id",
             "text"
+          ],
+          "type": "object"
+        },
+        "AgentControlMenu": {
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "options": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/AgentControlOption"
+              },
+              "type": "array"
+            },
+            "scope": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            },
+            "token": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "token",
+            "title",
+            "options"
+          ],
+          "type": "object"
+        },
+        "AgentControlOption": {
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "type": "string"
+            },
+            "selected": {
+              "type": "boolean"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "value",
+            "label",
+            "selected"
+          ],
+          "type": "object"
+        },
+        "AgentControlState": {
+          "properties": {
+            "approval": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentControlMenu"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "menu": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentControlMenu"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "permission": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "provider"
           ],
           "type": "object"
         },
@@ -9482,6 +9789,22 @@
               "required": [
                 "type",
                 "tabs"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "control": {
+                  "$ref": "#/schemas/success_response/$defs/AgentControlState"
+                },
+                "type": {
+                  "const": "agent_control",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "control"
               ],
               "type": "object"
             },

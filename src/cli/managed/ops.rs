@@ -15,22 +15,11 @@ use crate::api::schema::{
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
-pub(super) fn start(
-    session: &mut Session,
-    agent: &str,
-    cwd: &Path,
-    model: Option<&str>,
-) -> Result<(), Error> {
+pub(super) fn start(session: &mut Session, agent: &str, cwd: &Path) -> Result<(), Error> {
     if !matches!(agent, "codex" | "claude" | "agy") {
         return Err(Error::new(
             "unsupported_agent",
             format!("unsupported agent {agent}"),
-        ));
-    }
-    if model.is_some_and(|value| value.trim().is_empty() || value.chars().any(char::is_control)) {
-        return Err(Error::new(
-            "invalid_model",
-            "model must be a nonempty name without control characters",
         ));
     }
     let cwd = cwd
@@ -55,9 +44,7 @@ pub(super) fn start(
         name: "managed".into(),
         kind: agent.into(),
         pane_id: pane.clone(),
-        args: model
-            .map(|value| vec!["--model".into(), value.into()])
-            .unwrap_or_default(),
+        args: Vec::new(),
         timeout_ms: Some(START_TIMEOUT.as_millis() as u64),
     };
     // Only this command can own this newly created pane. Its login shell
@@ -208,6 +195,30 @@ pub(super) fn status(session: &Session) -> Result<Value, Error> {
         "state": state,
         "last_reply": info.last_reply.map(|reply| reply.text),
     });
+    if let Some(controls) = match state {
+        "stopped" => None,
+        _ => match control_status(session) {
+            Ok(controls) => Some(controls),
+            // A published session can outlive the binary that started its daemon.
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "invalid_request" | "unknown_method" | "agent_not_found"
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        },
+    } {
+        result["model"] = json!(controls.model);
+        result["permission_mode"] = json!(controls.permission);
+        result["approval"] = json!(controls.approval);
+        if controls.approval.is_some() {
+            result["state"] = json!("blocked");
+            result["blocked_reason"] = json!("approval_required");
+        }
+    }
     if let Some(id) = info.cli_session_id {
         result["agent_session_id"] = Value::String(id);
     }
@@ -226,6 +237,7 @@ pub(super) fn stopped_status(session: &Session) -> Value {
     result["state"] = json!("stopped");
     if let Some(object) = result.as_object_mut() {
         object.remove("blocked_reason");
+        object.insert("approval".into(), Value::Null);
     }
     result
 }
@@ -334,4 +346,127 @@ fn server_error(error: ErrorBody) -> Error {
         code => code,
     };
     Error::new(code, error.message)
+}
+
+pub(super) fn send_message(
+    session: &mut Session,
+    text: &str,
+    paths: Vec<std::path::PathBuf>,
+) -> Result<(), Error> {
+    if paths.is_empty() {
+        return send(session, text);
+    }
+    let params = crate::api::schema::AgentPromptFilesParams {
+        target: pane_id(session)?.to_owned(),
+        text: text.to_owned(),
+        paths,
+    };
+    match call(session, Method::AgentPromptFiles(params)).map_err(api_error)? {
+        ResponseResult::Ok {} => Ok(()),
+        _ => Err(unexpected_result()),
+    }
+}
+
+fn control(
+    session: &Session,
+    method: Method,
+) -> Result<crate::api::schema::AgentControlState, Error> {
+    match call(session, method).map_err(api_error)? {
+        ResponseResult::AgentControl { control } => Ok(control),
+        _ => Err(unexpected_result()),
+    }
+}
+
+fn control_status(session: &Session) -> Result<crate::api::schema::AgentControlState, Error> {
+    control(
+        session,
+        Method::AgentControlStatus(crate::api::schema::AgentControlTarget {
+            target: pane_id(session)?.into(),
+            binding: None,
+        }),
+    )
+}
+
+fn menu(
+    session: &Session,
+    kind: crate::api::schema::AgentControlKind,
+) -> Result<crate::api::schema::AgentControlMenu, Error> {
+    let state = control(
+        session,
+        Method::AgentControlOptions(crate::api::schema::AgentControlOptionsParams {
+            target: pane_id(session)?.into(),
+            binding: None,
+            kind,
+        }),
+    )?;
+    state
+        .menu
+        .ok_or_else(|| Error::new("unavailable", "The agent did not return any choices"))
+}
+
+pub(super) fn options(session: &Session) -> Result<Value, Error> {
+    use crate::api::schema::AgentControlKind;
+    let models = menu(session, AgentControlKind::Model)?;
+    let permissions = menu(session, AgentControlKind::Permission)?;
+    let state = control_status(session)?;
+    Ok(
+        json!({"provider": state.provider, "model": state.model, "permission_mode": state.permission,
+        "models": models, "permission_modes": permissions}),
+    )
+}
+
+pub(super) fn set(
+    session: &Session,
+    model: Option<&str>,
+    permission: Option<&str>,
+) -> Result<Value, Error> {
+    use crate::api::schema::{AgentControlKind, AgentControlSetParams};
+    let (kind, value) = match (model, permission) {
+        (Some(v), None) => (AgentControlKind::Model, v),
+        (None, Some(v)) => (AgentControlKind::Permission, v),
+        _ => {
+            return Err(Error::new(
+                "invalid_arguments",
+                "Select exactly one setting",
+            ))
+        }
+    };
+    let options = menu(session, kind)?;
+    let option = options
+        .options
+        .iter()
+        .find(|o| o.value.eq_ignore_ascii_case(value) || o.label.eq_ignore_ascii_case(value))
+        .ok_or_else(|| {
+            Error::new(
+                "invalid_choice",
+                format!("Unknown choice {value}. Use atum agent options to list available values."),
+            )
+        })?;
+    let state = control(
+        session,
+        Method::AgentControlSet(AgentControlSetParams {
+            target: pane_id(session)?.into(),
+            binding: None,
+            kind,
+            value: option.value.clone(),
+            token: options.token,
+        }),
+    )?;
+    Ok(
+        json!({"model": state.model, "permission_mode": state.permission, "approval": state.approval}),
+    )
+}
+
+pub(super) fn approve(session: &Session, request: &str, choice: &str) -> Result<Value, Error> {
+    use crate::api::schema::AgentControlApproveParams;
+    let state = control(
+        session,
+        Method::AgentControlApprove(AgentControlApproveParams {
+            target: pane_id(session)?.into(),
+            binding: None,
+            value: choice.into(),
+            token: request.into(),
+        }),
+    )?;
+    Ok(json!({"approval": state.approval}))
 }

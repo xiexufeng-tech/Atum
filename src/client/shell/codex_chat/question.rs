@@ -3,7 +3,7 @@ use crate::codex_transcript::{ChatOption, ChatProvider, ChatQuestion};
 
 pub(super) struct Picker {
     pub(super) id: String,
-    pub(super) selected: usize,
+    pub(super) selected: Option<usize>,
     pub(super) pending: Option<crate::protocol::CodexChatAnswer>,
     pub(super) custom: Option<TextEditor>,
     offset: usize,
@@ -14,7 +14,7 @@ impl Picker {
     pub(super) fn new(question: &ChatQuestion) -> Self {
         Self {
             id: question.id.clone(),
-            selected: 0,
+            selected: crate::client::chat_controls::initial_option(question),
             pending: None,
             custom: None,
             offset: 0,
@@ -23,10 +23,7 @@ impl Picker {
     }
 
     fn move_by(&mut self, amount: isize, count: usize) {
-        self.selected = self
-            .selected
-            .saturating_add_signed(amount)
-            .min(count.saturating_sub(1));
+        self.selected = crate::client::chat_controls::step_option(self.selected, count, amount);
         self.reveal_selection = true;
     }
 
@@ -48,7 +45,7 @@ impl Picker {
                 && key.modifiers.is_empty()
                 && key.kind == KeyEventKind::Press
             {
-                return Some(self.selected);
+                return self.selected;
             }
             custom.handle_key(key);
             return None;
@@ -65,7 +62,7 @@ impl Picker {
                 if key.kind == KeyEventKind::Press
                     && (key.code == KeyCode::Enter || hit.multi_select) =>
             {
-                return Some(self.selected)
+                return self.selected
             }
             _ => {}
         }
@@ -151,7 +148,7 @@ pub(super) fn render(
         .line_count(body.width);
     let mut ranges = Vec::with_capacity(question.options.len());
     for (index, option) in question.options.iter().enumerate() {
-        let selected = picker.selected == index;
+        let selected = picker.selected == Some(index);
         let style = if !crate::client::chat_option_enabled(question, index) {
             Style::default().fg(palette.overlay0)
         } else if selected {
@@ -191,7 +188,7 @@ pub(super) fn render(
         visible as u16,
     );
     if picker.reveal_selection {
-        if let Some(range) = ranges.get(picker.selected) {
+        if let Some(range) = picker.selected.and_then(|index| ranges.get(index)) {
             picker.offset = picker
                 .offset
                 .max(range.end.saturating_sub(visible))

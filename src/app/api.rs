@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 mod agent_view;
 mod agents;
+pub(super) mod controls;
 mod env;
 mod integrations;
 mod layouts;
@@ -29,6 +30,10 @@ enum RuntimeExitAction {
 impl App {
     pub(crate) fn handle_internal_event_with_render_impact(&mut self, ev: AppEvent) -> bool {
         match ev {
+            AppEvent::NativeControlPoll(target) => {
+                self.poll_native_control(&target);
+                false
+            }
             AppEvent::GitStatusRefreshed {
                 results,
                 cache_updates,
@@ -90,6 +95,10 @@ impl App {
         &mut self,
         ev: AppEvent,
     ) -> Vec<crate::app::actions::PaneStateUpdate> {
+        if let AppEvent::NativeControlPoll(target) = ev {
+            self.poll_native_control(&target);
+            return Vec::new();
+        }
         let mut worktree_restore_failed = false;
         let ev = match ev {
             AppEvent::WorktreeRuntimeRestoreFailed {
@@ -1125,7 +1134,7 @@ impl App {
                 return self.handle_agent_view_clear(request.id, params);
             }
             Method::AgentStart(params) => return self.handle_agent_start(request.id, params),
-            Method::AgentPrompt(_) | Method::AgentPromptIdle(_) => {
+            Method::AgentPrompt(_) | Method::AgentPromptIdle(_) | Method::AgentPromptFiles(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",
@@ -1138,6 +1147,16 @@ impl App {
                     "invalid_request",
                     "agent.wait is handled by the api server",
                 );
+            }
+            Method::AgentControlStatus(_)
+            | Method::AgentControlSet(_)
+            | Method::AgentControlOptions(_)
+            | Method::AgentControlApprove(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "deferred_required",
+                    "native control requires deferred dispatch",
+                )
             }
             Method::AgentRead(params) => return self.handle_agent_read(request.id, params),
             Method::AgentExplain(target) => return self.handle_agent_explain(request.id, target),

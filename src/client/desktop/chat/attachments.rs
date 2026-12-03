@@ -1,7 +1,7 @@
 use super::*;
-use crate::client::chat_images::{check_add, DraftImage};
+use crate::client::chat_images::{check_add, load_paths, DraftAttachment};
 use crate::codex_transcript::ChatImage;
-use crate::protocol::{MAX_CHAT_IMAGES, MAX_CLIPBOARD_IMAGE_PAYLOAD};
+use crate::protocol::{MAX_CHAT_ATTACHMENTS, MAX_CLIPBOARD_IMAGE_PAYLOAD};
 use gpui::{img, ClipboardEntry, PathPromptOptions, RenderImage};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -112,14 +112,14 @@ impl Render for Preview {
 
 #[derive(Default)]
 pub(super) struct Attachments {
-    pub images: Vec<DraftImage>,
-    previews: Vec<Entity<Preview>>,
+    pub items: Vec<DraftAttachment>,
+    previews: Vec<Option<Entity<Preview>>>,
     pub loading: bool,
 }
 
 impl Attachments {
     pub(super) fn clear(&mut self) {
-        self.images.clear();
+        self.items.clear();
         self.previews.clear();
     }
 }
@@ -153,9 +153,9 @@ impl Chat {
         if images.is_empty() {
             return;
         }
-        let available = MAX_CHAT_IMAGES.saturating_sub(self.attachments.images.len());
+        let available = MAX_CHAT_ATTACHMENTS.saturating_sub(self.attachments.items.len());
         if images.len() > available {
-            self.error = Some(format!("每条消息最多添加 {MAX_CHAT_IMAGES} 张图片。"));
+            self.error = Some(format!("每条消息最多添加 {MAX_CHAT_ATTACHMENTS} 个附件。"));
             return;
         }
         self.attachments.loading = true;
@@ -167,16 +167,16 @@ impl Chat {
                     if image.format == gpui::ImageFormat::Tiff {
                         let png = crate::platform::read_clipboard_image()
                             .ok_or_else(|| "无法读取剪贴板图片。".to_owned())?;
-                        return DraftImage::new(&png.bytes);
+                        return DraftAttachment::new(&png.bytes);
                     }
-                    DraftImage::new(&image.bytes)
+                    DraftAttachment::new(&image.bytes)
                 })
                 .collect()
         });
         self.finish_attachment_load(load, cx);
     }
 
-    fn choose_images(&mut self, cx: &mut Context<Self>) {
+    fn choose_files(&mut self, cx: &mut Context<Self>) {
         if !self.can_attach() {
             return;
         }
@@ -184,12 +184,12 @@ impl Chat {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("添加图片".into()),
+            prompt: Some("添加附件".into()),
         });
-        let available = MAX_CHAT_IMAGES.saturating_sub(self.attachments.images.len());
+        let available = MAX_CHAT_ATTACHMENTS.saturating_sub(self.attachments.items.len());
         let remaining_bytes = MAX_CLIPBOARD_IMAGE_PAYLOAD.saturating_sub(
             self.attachments
-                .images
+                .items
                 .iter()
                 .map(|image| image.byte_len)
                 .sum(),
@@ -199,18 +199,37 @@ impl Chat {
             match selection
                 .await
                 .map_err(|_| "无法打开文件选择器。".to_owned())?
-                .map_err(|e| format!("无法选择图片：{e}"))?
+                .map_err(|e| format!("无法选择附件：{e}"))?
             {
-                Some(paths) => load_paths(paths, available, remaining_bytes),
+                Some(paths) => load_paths(&paths, available, remaining_bytes),
                 None => Ok(Vec::new()),
             }
         });
         self.finish_attachment_load(load, cx);
     }
 
+    pub(super) fn drop_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if !self.can_attach() {
+            return;
+        }
+        let available = MAX_CHAT_ATTACHMENTS.saturating_sub(self.attachments.items.len());
+        let remaining = MAX_CLIPBOARD_IMAGE_PAYLOAD.saturating_sub(
+            self.attachments
+                .items
+                .iter()
+                .map(|item| item.byte_len)
+                .sum(),
+        );
+        self.attachments.loading = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { load_paths(&paths, available, remaining) });
+        self.finish_attachment_load(task, cx);
+    }
+
     fn finish_attachment_load(
         &mut self,
-        load: gpui::Task<Result<Vec<DraftImage>, String>>,
+        load: gpui::Task<Result<Vec<DraftAttachment>, String>>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |chat, cx| {
@@ -219,16 +238,16 @@ impl Chat {
                 let draft = &mut chat.attachments;
                 draft.loading = false;
                 match result.and_then(|images| {
-                    check_add(&draft.images, &images)?;
+                    check_add(&draft.items, &images)?;
                     Ok(images)
                 }) {
                     Ok(images) if !images.is_empty() => {
-                        draft.previews.extend(
-                            images
-                                .iter()
-                                .map(|image| Preview::load(&image.preview, 58., 48., cx)),
-                        );
-                        draft.images.extend(images);
+                        draft.previews.extend(images.iter().map(|item| {
+                            item.preview
+                                .as_ref()
+                                .map(|image| Preview::load(image, 58., 48., cx))
+                        }));
+                        draft.items.extend(images);
                         chat.error = None;
                     }
                     Ok(_) => (),
@@ -242,9 +261,9 @@ impl Chat {
     }
 
     pub(super) fn attach_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = self.can_attach() && self.attachments.images.len() < MAX_CHAT_IMAGES;
+        let enabled = self.can_attach() && self.attachments.items.len() < MAX_CHAT_ATTACHMENTS;
         div()
-            .id("attach-images")
+            .id("attach-files")
             .flex_none()
             .px(px(5.))
             .py(px(2.))
@@ -256,14 +275,14 @@ impl Chat {
             .child(if self.attachments.loading {
                 "读取中"
             } else {
-                "图片"
+                "＋"
             })
             .when(enabled, |button| {
                 button
                     .cursor_pointer()
                     .on_click(cx.listener(|chat, _, window, cx| {
                         chat.focus.focus(window);
-                        chat.choose_images(cx);
+                        chat.choose_files(cx);
                     }))
             })
     }
@@ -285,7 +304,8 @@ impl Chat {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(preview.clone())
+                    .when_some(preview.clone(), |card, preview| card.child(preview))
+                    .child(self.attachments.items[index].label())
                     .child(
                         div()
                             .id(("remove-image", index))
@@ -295,10 +315,9 @@ impl Chat {
                             .when(enabled, |button| {
                                 button.cursor_pointer().on_click(cx.listener(
                                     move |chat, _, _, cx| {
-                                        if chat.can_attach()
-                                            && index < chat.attachments.images.len()
+                                        if chat.can_attach() && index < chat.attachments.items.len()
                                         {
-                                            chat.attachments.images.remove(index);
+                                            chat.attachments.items.remove(index);
                                             chat.attachments.previews.remove(index);
                                             chat.error = None;
                                             cx.notify();
@@ -311,25 +330,6 @@ impl Chat {
         }
         strip
     }
-}
-
-fn load_paths(
-    paths: Vec<PathBuf>,
-    available: usize,
-    mut remaining_bytes: usize,
-) -> Result<Vec<DraftImage>, String> {
-    if paths.len() > available {
-        return Err(format!("每条消息最多添加 {MAX_CHAT_IMAGES} 张图片。"));
-    }
-    let mut images = Vec::with_capacity(paths.len());
-    for path in paths {
-        let image = DraftImage::from_path(&path)?;
-        remaining_bytes = remaining_bytes
-            .checked_sub(image.byte_len)
-            .ok_or_else(|| "图片总大小超过 16 MiB。".to_owned())?;
-        images.push(image);
-    }
-    Ok(images)
 }
 
 #[cfg(test)]

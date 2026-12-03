@@ -15,6 +15,7 @@
 
 mod attach;
 mod catalog_reload;
+mod chat_controls;
 pub(crate) mod chat_images;
 mod clipboard_forwarding;
 mod clipboard_images;
@@ -44,6 +45,7 @@ mod terminal_setup;
 mod timer;
 mod transport;
 
+const CHAT_FILES_UNSUPPORTED: &str = "当前会话不支持文件附件。请更新 Agent 主机上的 Atum。";
 const CHAT_IMAGES_UNSUPPORTED: &str = "当前会话不支持发送图片。请移除图片后再发送文字。";
 const CHAT_THINKING_INTERVAL: Duration = Duration::from_millis(400);
 // Reserve all three dot positions even when the terminal wraps a narrow panel.
@@ -939,14 +941,7 @@ async fn run_client_loop(
                 };
                 if pending_activation.is_some()
                     || write_stream.active_id() != &endpoint_id
-                    || !shell
-                        .desktop_chat_panels(state.reported_size.0, state.reported_size.1)
-                        .iter()
-                        .any(|panel| {
-                            panel.pane_id == pane_id
-                                && panel.binding == binding
-                                && panel.endpoint_id == endpoint_id
-                        })
+                    || !shell.desktop_chat_visible(&pane_id, &binding, state.reported_size)
                 {
                     continue;
                 }
@@ -959,6 +954,41 @@ async fn run_client_loop(
                     &mut state,
                     outcome,
                     None,
+                    &mut write_stream,
+                    &mut pending_activation,
+                    &mut endpoint_commands,
+                    &mut prefix_input_source,
+                    &mut scheduled_activation,
+                )? {
+                    return Ok(());
+                }
+            }
+            ClientLoopEvent::DesktopChatControl {
+                endpoint_id,
+                pane_id,
+                binding,
+                action,
+            } => {
+                let Some(shell) = state.shell.as_mut() else {
+                    continue;
+                };
+                if pending_activation.is_some()
+                    || write_stream.active_id() != &endpoint_id
+                    || !write_stream.active_surface_available()
+                    || !shell.desktop_chat_visible(&pane_id, &binding, state.reported_size)
+                {
+                    continue;
+                }
+                let mut outcome = shell::ClientShellInput::default();
+                shell.desktop_chat_control(pane_id, binding, action, &mut outcome);
+                let frame = outcome
+                    .repaint
+                    .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
+                    .flatten();
+                if finish_client_shell_input(
+                    &mut state,
+                    outcome,
+                    frame,
                     &mut write_stream,
                     &mut pending_activation,
                     &mut endpoint_commands,

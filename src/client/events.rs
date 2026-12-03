@@ -9,6 +9,12 @@ pub(super) enum ClientLoopEvent {
         pane_id: String,
         binding: String,
     },
+    DesktopChatControl {
+        endpoint_id: endpoint::ClientEndpointId,
+        pane_id: String,
+        binding: String,
+        action: super::chat_controls::ChatControlAction,
+    },
     DesktopChatSend {
         endpoint_id: endpoint::ClientEndpointId,
         request: crate::protocol::CodexChatSubmit,

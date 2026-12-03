@@ -37,6 +37,7 @@ pub(crate) use codex_question::matches_label as codex_option_label_matches;
 mod cursor;
 mod input;
 mod kitty_keyboard;
+pub(crate) mod native_control;
 mod osc;
 mod state;
 mod terminal;
@@ -1529,6 +1530,8 @@ async fn run_terminal_compression_task(
 /// Dropping this aborts async tasks and closes the PTY. An already-running bounded
 /// compression step may finish before releasing its terminal reference.
 pub struct PaneRuntime {
+    control_input: Cell<u64>,
+    control_memory: std::cell::RefCell<native_control::Memory>,
     last_composer_input: Cell<Option<codex_composer::QueuedInput>>,
     codex_chat: crate::codex_transcript::Monitor,
     pane_id: PaneId,
@@ -2696,6 +2699,8 @@ impl PaneRuntime {
         );
 
         Ok(Self {
+            control_input: Cell::new(0),
+            control_memory: Default::default(),
             last_composer_input: Cell::new(None),
             codex_chat,
             pane_id,
@@ -3325,6 +3330,8 @@ impl PaneRuntime {
         };
 
         Ok(Self {
+            control_input: Cell::new(0),
+            control_memory: Default::default(),
             last_composer_input: Cell::new(None),
             codex_chat,
             pane_id,
@@ -3729,7 +3736,12 @@ impl PaneRuntime {
         let revision = (self.codex_chat_active()
             && codex_composer::input_may_edit_composer(&bytes))
         .then(|| self.content_seq());
+        let input = !bytes.is_empty() && !matches!(&bytes[..], b"\x1b[I" | b"\x1b[O");
         self.io.try_send_bytes(bytes)?;
+        if input {
+            self.control_input
+                .set(self.control_input.get().wrapping_add(1));
+        }
         if let Some(revision) = revision {
             self.last_composer_input
                 .set(Some(codex_composer::QueuedInput {
@@ -3767,6 +3779,8 @@ impl PaneRuntime {
         let receiver = self
             .io
             .queue_user_input_submission(text, enter, delay, deadline)?;
+        self.control_input
+            .set(self.control_input.get().wrapping_add(1));
         if let Some(revision) = revision {
             self.last_composer_input
                 .set(Some(codex_composer::QueuedInput {
@@ -3943,6 +3957,10 @@ impl PaneRuntime {
 
     pub(crate) fn agent_inspection(&self) -> Option<crate::codex_transcript::Inspection> {
         self.codex_chat.inspection(self.child_pid()?)
+    }
+
+    pub(crate) fn codex_recorded_settings(&self) -> (Option<String>, Option<String>) {
+        self.codex_chat.codex_recorded_settings()
     }
 
     pub(crate) fn chat_submitted(&self, binding: &str) {
@@ -4222,6 +4240,8 @@ impl PaneRuntime {
                 detect_reset_notify: Arc::new(Notify::new()),
                 pending_release: Arc::new(Mutex::new(None)),
                 preserve_processes_on_drop: true,
+                control_input: Cell::new(0),
+                control_memory: Default::default(),
                 last_composer_input: Cell::new(None),
                 codex_chat: Default::default(),
                 compression,
@@ -5555,6 +5575,8 @@ mod tests {
         ));
         let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
         let runtime = PaneRuntime {
+            control_input: Cell::new(0),
+            control_memory: Default::default(),
             last_composer_input: Cell::new(None),
             codex_chat: Default::default(),
             self_reported_agent_active: Arc::new(AtomicBool::new(false)),
@@ -5597,6 +5619,8 @@ mod tests {
         ));
         let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
         let runtime = PaneRuntime {
+            control_input: Cell::new(0),
+            control_memory: Default::default(),
             last_composer_input: Cell::new(None),
             codex_chat: Default::default(),
             self_reported_agent_active: Arc::new(AtomicBool::new(false)),
