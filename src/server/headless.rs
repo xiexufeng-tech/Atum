@@ -1201,9 +1201,22 @@ impl HeadlessServer {
         }
         self.check_chat_composer(request, runtime)?;
         let bytes = app::codex_chat_submission(runtime, &request.text);
+        self.send_chat_input(runtime, &request.binding, bytes.into())
+    }
+
+    fn send_chat_input(
+        &self,
+        runtime: &crate::terminal::TerminalRuntime,
+        binding: &str,
+        bytes: Bytes,
+    ) -> Result<(), String> {
         runtime
-            .try_send_bytes(bytes.into())
-            .map_err(|_| "终端输入队列暂不可用，请重试。".into())
+            .try_send_bytes(bytes)
+            .map_err(|_| "终端输入队列暂不可用，请重试。")?;
+        runtime.chat_submitted(binding);
+        self.app.render_dirty.request_generic();
+        self.app.render_notify.notify_one();
+        Ok(())
     }
 
     fn check_chat_composer(

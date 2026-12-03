@@ -114,6 +114,7 @@ struct Reader {
     conversation: Conversation,
     registered: bool,
     status: Option<String>,
+    idle_since: Option<Instant>,
 }
 
 impl Reader {
@@ -140,6 +141,12 @@ impl Reader {
         let new_id = source.as_ref().map(|s| &s.id) != self.source.as_ref().map(|s| &s.id);
         let status = entry.as_ref().and_then(|e| e.status.clone());
         let mut changed = new_id || self.status != status;
+        if new_id || self.status != status {
+            self.idle_since = (status.as_deref() == Some("idle")
+                && !new_id
+                && self.status.as_deref() == Some("busy"))
+            .then(Instant::now);
+        }
         self.status = status;
         self.source = source;
         if new_id {
@@ -568,9 +575,19 @@ pub(super) async fn follow(
             let live = state.live.as_mut().unwrap();
             live.ready = id.is_some();
             live.claude_source.clone_from(&reader.source);
+            let rebound = live.chat.binding != binding;
             live.chat.binding = binding;
             let conversation = &reader.conversation;
-            live.preview = conversation.preview(reader.status.as_deref());
+            let mut preview = conversation.preview(reader.status.as_deref());
+            // Claude can publish idle before its final transcript record reaches disk.
+            if conversation.active
+                && reader
+                    .idle_since
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+            {
+                preview = TurnPreview::StatusOnly;
+            }
+            let turn_changed = live.update_turn(preview, rebound, &conversation.messages);
             if changed {
                 live.chat.messages.clone_from(&conversation.messages);
                 if live.questions != conversation.questions {
@@ -586,7 +603,7 @@ pub(super) async fn follow(
             let current = content_seq.load(Ordering::Acquire);
             let screen_changed = revision != current;
             revision = current;
-            if changed || screen_changed {
+            if changed || screen_changed || turn_changed {
                 dirty.request_generic();
                 wake.notify_one();
             }

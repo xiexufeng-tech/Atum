@@ -176,26 +176,25 @@ pub(super) fn snapshot_with_completions(
                         .runtime_for_pane_in_workspace(&app.terminal_runtimes, ws, id)
                 })
                 .and_then(|runtime| {
-                    use crate::codex_transcript::{
-                        ChatMessage, ChatProvider, ChatRole, TurnPreview,
-                    };
+                    use crate::codex_transcript::{ChatMessage, ChatRole, TurnPreview};
                     let (mut chat, preview) = runtime.codex_chat()?;
-                    if let Some(last) = chat.messages.last().filter(|m| {
-                        chat.question.is_none()
-                            && preview != TurnPreview::Inactive
-                            && (m.role == ChatRole::User
-                                || (chat.provider == ChatProvider::Claude
-                                    && preview == TurnPreview::StatusOnly))
-                    }) {
-                        let text = if pane.agent_status == crate::api::schema::AgentStatus::Blocked
-                        {
-                            "等待终端确认…".to_owned()
-                        } else {
-                            (preview == TurnPreview::PlainReply && !last.text.trim().is_empty())
-                                .then(|| runtime.chat_live_reply(chat.provider, &last.text))
-                                .flatten()
-                                .unwrap_or_else(|| format!("{} 正在处理…", chat.provider.label()))
-                        };
+                    let blocked = pane.agent_status == crate::api::schema::AgentStatus::Blocked;
+                    let activity = if chat.question.is_some() || !chat.thinking {
+                        None
+                    } else if blocked {
+                        Some("等待终端确认…".to_owned())
+                    } else if preview == TurnPreview::PlainReply {
+                        chat.messages
+                            .last()
+                            .filter(|last| {
+                                last.role == ChatRole::User && !last.text.trim().is_empty()
+                            })
+                            .and_then(|last| runtime.chat_live_reply(chat.provider, &last.text))
+                    } else {
+                        None
+                    };
+                    chat.thinking &= !blocked && chat.question.is_none();
+                    if let Some(text) = activity {
                         chat.messages.push(ChatMessage {
                             role: ChatRole::Activity,
                             images: Vec::new(),
@@ -739,6 +738,7 @@ mod tests {
                 focused: false,
                 right_click_passthrough: false,
                 codex_chat: Some(CodexChat {
+                    thinking: false,
                     supports_image_input: true,
                     provider: Default::default(),
                     binding: n.to_string(),

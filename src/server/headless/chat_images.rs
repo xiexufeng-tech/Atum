@@ -187,9 +187,7 @@ impl HeadlessServer {
         } else {
             app::codex_chat_submission(runtime, &request.text)
         };
-        runtime
-            .try_send_bytes(bytes.into())
-            .map_err(|_| "终端输入队列暂不可用。")?;
+        self.send_chat_input(runtime, &request.binding, bytes.into())?;
         Ok(true)
     }
 

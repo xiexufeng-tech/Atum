@@ -7,6 +7,7 @@ fn projected() -> ClientShellSnapshot {
         provider: crate::codex_transcript::ChatProvider::Codex,
         supports_image_input: true,
         binding: "session-a".into(),
+        thinking: false,
         question: None,
         messages: (0..20)
             .map(|n| ChatMessage {
@@ -40,6 +41,32 @@ fn state() -> ClientShellState {
     state.set_pane_surface(full_surface(&state));
     state.compose(106, 20).unwrap();
     state
+}
+
+#[test]
+fn chat_history_shows_thinking_until_a_question_or_completion() {
+    let mut state = state();
+    let mut projection = projected();
+    let is_visible = |state: &mut ClientShellState| {
+        frame_rows(&state.compose(106, 20).unwrap())
+            .iter()
+            .any(|row| row.replace(' ', "").contains("正在思考…"))
+    };
+    assert!(!is_visible(&mut state));
+    projection.panes[0].codex_chat.as_mut().unwrap().thinking = true;
+    state.set_snapshot(Box::new(projection.clone()));
+    assert!(is_visible(&mut state));
+
+    projection.panes[0].codex_chat.as_mut().unwrap().question =
+        Some(crate::codex_transcript::ChatQuestion {
+            question: "Continue?".into(),
+            ..Default::default()
+        });
+    state.set_snapshot(Box::new(projection));
+    assert!(!is_visible(&mut state));
+
+    state.set_snapshot(Box::new(projected()));
+    assert!(!is_visible(&mut state));
 }
 
 fn key(state: &mut ClientShellState, code: KeyCode) -> ClientShellInput {

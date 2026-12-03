@@ -12,7 +12,7 @@ pub(crate) use rollout::fit_previews;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -92,6 +92,8 @@ pub(crate) struct ChatQuestion {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CodexChat {
+    #[serde(default)]
+    pub(crate) thinking: bool,
     #[serde(default)]
     pub(crate) supports_image_input: bool,
     #[serde(default)]
@@ -175,6 +177,7 @@ struct Live {
     chat: CodexChat,
     candidates: Vec<PathBuf>,
     preview: TurnPreview,
+    submitted_at: Option<Instant>,
     questions: Vec<ChatQuestion>,
     question_page: QuestionPage,
     question_cursor: Option<(PathBuf, u64)>,
@@ -182,6 +185,29 @@ struct Live {
     daemon_cursor: Option<(PathBuf, u64)>,
     claude_source: Option<claude::Source>,
     work: tokio::task::AbortHandle,
+}
+
+impl Live {
+    // Bridge the interval between PTY submission and the provider's first turn event.
+    // Commands handled entirely by the native CLI may never create a turn.
+    fn update_turn(
+        &mut self,
+        preview: TurnPreview,
+        rebound: bool,
+        messages: &[ChatMessage],
+    ) -> bool {
+        if self.submitted_at.is_some_and(|at| {
+            preview != TurnPreview::Inactive
+                || rebound
+                || self.chat.messages != messages
+                || at.elapsed() >= Duration::from_secs(5)
+        }) {
+            self.submitted_at = None;
+        }
+        self.preview = preview;
+        let thinking = preview != TurnPreview::Inactive || self.submitted_at.is_some();
+        std::mem::replace(&mut self.chat.thinking, thinking) != thinking
+    }
 }
 
 impl Drop for Live {
@@ -272,6 +298,7 @@ impl Monitor {
                 process,
                 candidates: Vec::new(),
                 preview: TurnPreview::Inactive,
+                submitted_at: None,
                 ready: state.binding.last_session.is_none(),
                 daemon_cursor: None,
                 claude_source: None,
@@ -279,6 +306,7 @@ impl Monitor {
                 question_page: QuestionPage::default(),
                 question_cursor: None,
                 chat: CodexChat {
+                    thinking: false,
                     supports_image_input: true,
                     provider,
                     binding,
@@ -314,6 +342,20 @@ impl Monitor {
                         }
                 }),
             ));
+        }
+    }
+
+    pub(crate) fn submitted(&self, binding: &str) {
+        let mut state = self.0.lock().unwrap();
+        if let Some(live) = state
+            .live
+            .as_mut()
+            .filter(|live| live.chat.binding == binding)
+        {
+            if live.preview == TurnPreview::Inactive {
+                live.submitted_at = Some(Instant::now());
+                live.chat.thinking = true;
+            }
         }
     }
 
@@ -530,7 +572,10 @@ async fn follow(
             let live = state.live.as_mut().unwrap();
             live.ready = ready;
             live.question_cursor = reader.question_cursor();
-            live.preview = reader.preview();
+            let rebound = binding
+                .as_ref()
+                .is_some_and(|binding| *binding != live.chat.binding);
+            let turn_changed = live.update_turn(reader.preview(), rebound, &reader.messages);
             let revision = content_seq.load(std::sync::atomic::Ordering::Acquire);
             let refresh_preview = (live.preview == TurnPreview::PlainReply
                 || !reader.questions.is_empty())
@@ -548,7 +593,7 @@ async fn follow(
                     live.question_page.current = None;
                 }
             }
-            if changed || switched || refresh_preview {
+            if changed || switched || refresh_preview || turn_changed {
                 dirty.request_generic();
                 wake.notify_one();
             }
@@ -627,6 +672,55 @@ fn owned_files(shell: u32, process: Process) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    fn test_live() -> Live {
+        let job = tokio::spawn(std::future::pending::<()>());
+        Live {
+            process: Process { pid: 1, started: 1 },
+            chat: CodexChat {
+                thinking: false,
+                supports_image_input: true,
+                provider: ChatProvider::Codex,
+                binding: "current".into(),
+                messages: Vec::new(),
+                question: None,
+            },
+            candidates: Vec::new(),
+            preview: TurnPreview::Inactive,
+            submitted_at: None,
+            ready: true,
+            daemon_cursor: None,
+            claude_source: None,
+            questions: Vec::new(),
+            question_page: QuestionPage::default(),
+            question_cursor: None,
+            work: job.abort_handle(),
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_thinking_bridges_submission_until_the_bound_turn_changes() {
+        let monitor = Monitor::default();
+        monitor.0.lock().unwrap().live = Some(test_live());
+        monitor.submitted("previous");
+        assert!(!monitor.snapshot().unwrap().0.thinking);
+        monitor.submitted("current");
+        let mut state = monitor.0.lock().unwrap();
+        let live = state.live.as_mut().unwrap();
+        assert!(live.chat.thinking);
+        // A registry or file-path change may precede the first user record.
+        assert!(!live.update_turn(TurnPreview::Inactive, false, &[]));
+        assert!(live.chat.thinking);
+        assert!(!live.update_turn(TurnPreview::StatusOnly, false, &[]));
+        assert!(live.submitted_at.is_none());
+        assert!(live.update_turn(TurnPreview::Inactive, false, &[]));
+        assert!(!live.chat.thinking);
+
+        live.submitted_at = Some(Instant::now() - Duration::from_secs(6));
+        live.chat.thinking = true;
+        assert!(live.update_turn(TurnPreview::Inactive, false, &[]));
+        assert!(!live.chat.thinking);
+    }
+
     #[tokio::test]
     async fn codex_question_reservation_rejects_duplicates_revisits_and_stale_rollouts() {
         let monitor = Monitor::default();
@@ -640,26 +734,10 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let job = tokio::spawn(std::future::pending::<()>());
-        monitor.0.lock().unwrap().live = Some(Live {
-            process: Process { pid: 1, started: 1 },
-            chat: CodexChat {
-                supports_image_input: true,
-                provider: ChatProvider::Codex,
-                binding: "current".into(),
-                messages: Vec::new(),
-                question: None,
-            },
-            candidates: Vec::new(),
-            preview: TurnPreview::StatusOnly,
-            ready: true,
-            daemon_cursor: None,
-            claude_source: None,
-            questions: questions.clone(),
-            question_page: QuestionPage::default(),
-            question_cursor: Some((record.path().to_owned(), 0)),
-            work: job.abort_handle(),
-        });
+        let mut live = test_live();
+        live.questions = questions.clone();
+        live.question_cursor = Some((record.path().to_owned(), 0));
+        monitor.0.lock().unwrap().live = Some(live);
 
         let present = |index: usize| {
             monitor

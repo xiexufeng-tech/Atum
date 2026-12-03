@@ -30,6 +30,7 @@ pub(crate) struct DesktopChatPanel {
     pub(crate) provider: ChatProvider,
     pub(crate) supports_image_input: bool,
     pub(crate) messages: Vec<ChatMessage>,
+    pub(crate) thinking: bool,
     pub(crate) question: Option<ChatQuestion>,
 }
 
@@ -83,11 +84,15 @@ impl Panels {
                 chat.provider = p.provider;
                 chat.supports_image_input = p.supports_image_input;
                 chat.present_question(p.question, cx);
-                if chat.messages.iter().map(|row| &row.message).ne(&p.messages) {
+                let messages_changed = chat.messages.iter().map(|row| &row.message).ne(&p.messages);
+                if messages_changed || chat.thinking != p.thinking {
                     let at_bottom =
                         chat.history.max_offset().height + chat.history.offset().y <= px(2.);
-                    chat.messages =
-                        MessageRow::update(std::mem::take(&mut chat.messages), p.messages, cx);
+                    if messages_changed {
+                        chat.messages =
+                            MessageRow::update(std::mem::take(&mut chat.messages), p.messages, cx);
+                    }
+                    chat.thinking = p.thinking;
                     if at_bottom {
                         chat.history.scroll_to_bottom();
                     }
@@ -228,6 +233,7 @@ struct Chat {
     terminal: FocusHandle,
     input: mpsc::UnboundedSender<ClientLoopEvent>,
     messages: Vec<MessageRow>,
+    thinking: bool,
     question: Option<QuestionCard>,
     history: ScrollHandle,
     composer: ScrollHandle,
@@ -273,6 +279,7 @@ impl Chat {
             terminal,
             input,
             messages: Vec::new(),
+            thinking: false,
             question: None,
             history: ScrollHandle::new(),
             composer: ScrollHandle::new(),
@@ -635,7 +642,7 @@ impl Render for Chat {
             .track_scroll(&self.history)
             .px(px(12.))
             .py(px(4.));
-        if self.messages.is_empty() && self.question.is_none() {
+        if self.messages.is_empty() && self.question.is_none() && !self.thinking {
             history = history.child(div().text_size(px(12.)).text_color(rgb(0x999999)).child(
                 if self.target.binding.is_empty() {
                     format!("正在连接 {} 会话…", self.provider.label())
@@ -670,6 +677,15 @@ impl Render for Chat {
                         )
                     })
                     .children(row.previews.iter().cloned()),
+            );
+        }
+        if self.thinking && self.question.is_none() {
+            history = history.child(
+                div()
+                    .py(px(8.))
+                    .text_size(px(12.))
+                    .text_color(rgb(0xa8a8a8))
+                    .child("正在思考…"),
             );
         }
         let enabled = if self.custom_answer_active() {

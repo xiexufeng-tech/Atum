@@ -124,6 +124,15 @@ fn history<'a>(
             lines.extend_from_slice(draft.previews.lines(image));
         }
     }
+    if chat.thinking && chat.question.is_none() {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.push(Line::styled(
+            "正在思考…",
+            Style::default().fg(palette.subtext0),
+        ));
+    }
     if !draft.images.is_empty() && draft.picker.is_none() {
         let count = draft.images.len();
         lines.push(Line::default());
@@ -759,6 +768,7 @@ impl ClientShellState {
                     rect: hit.rect,
                     provider: chat.provider,
                     supports_image_input: chat.supports_image_input,
+                    thinking: chat.thinking,
                     messages: chat.messages.clone(),
                     question: chat.question.clone(),
                 })

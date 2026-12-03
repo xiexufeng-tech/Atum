@@ -636,6 +636,10 @@ impl TerminalRuntime {
         self.0.chat_composer_empty(provider)
     }
 
+    pub(crate) fn chat_submitted(&self, binding: &str) {
+        self.0.chat_submitted(binding);
+    }
+
     pub(crate) fn codex_chat_active(&self) -> bool {
         self.0.codex_chat_active()
     }

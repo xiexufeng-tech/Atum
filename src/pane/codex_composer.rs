@@ -18,6 +18,14 @@ impl QueuedInput {
     }
 }
 
+pub(super) fn waiting_for_startup(screen: &str) -> bool {
+    screen.trim_end().lines().next_back().is_some_and(|footer| {
+        footer
+            .split_whitespace()
+            .eq(["Waiting", "for", "startup", "·", "esc", "cancel"])
+    })
+}
+
 impl PaneRuntime {
     pub(crate) fn chat_input_time(&self) -> Option<std::time::Instant> {
         self.last_composer_input.get().map(|input| input.queued)
@@ -287,6 +295,13 @@ mod tests {
         let ansi = format!("\x1b[?2004h{screen}{cursor}");
         PaneRuntime::test_with_screen_bytes(60, 10, ansi.as_bytes())
             .chat_composer_empty(ChatProvider::Codex)
+    }
+
+    #[test]
+    fn codex_chat_waits_only_for_the_live_startup_footer() {
+        let pending = "› hello\n\n  Waiting for startup  · esc cancel\n\n";
+        assert!(waiting_for_startup(pending));
+        assert!(!waiting_for_startup(&format!("{pending}› next")));
     }
 
     #[tokio::test]

@@ -3919,10 +3919,25 @@ impl PaneRuntime {
         crate::codex_transcript::TurnPreview,
     )> {
         let (mut chat, preview, questions) = self.codex_chat.snapshot()?;
+        // A cold Codex instance can accept a turn before it creates a rollout.
+        // Its live cancel footer confirms the submitted turn is still pending.
+        if !chat.thinking
+            && chat.provider == crate::codex_transcript::ChatProvider::Codex
+            && chat.messages.is_empty()
+            && self.last_composer_input.get().is_some()
+            && codex_composer::waiting_for_startup(&self.detection_text())
+        {
+            self.codex_chat.submitted(&chat.binding);
+            chat.thinking = true;
+        }
         chat.question = self
             .chat_question(chat.provider, &questions)
             .and_then(|q| self.codex_chat.present_question(&chat.binding, q));
         Some((chat, preview))
+    }
+
+    pub(crate) fn chat_submitted(&self, binding: &str) {
+        self.codex_chat.submitted(binding);
     }
 
     pub(crate) fn codex_chat_active(&self) -> bool {
