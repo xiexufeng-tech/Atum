@@ -16,7 +16,12 @@ cargo run --locked --bin atum
 ./scripts/package-macos.sh
 ```
 
-打包脚本输出应用包的绝对路径。默认生成发行构建。传入 `debug` 可生成调试构建。可以把应用包复制到“应用程序”，然后双击启动。应用包包含当前构建架构的可执行文件，并使用本机临时签名。
+打包脚本输出应用包的绝对路径。两个版本可以同时放入“应用程序”，分别启动。应用包包含当前构建架构的可执行文件，并使用本机临时签名。
+
+| 版本 | 打包命令 | 应用包 | Bundle ID |
+| --- | --- | --- | --- |
+| 正式版 | `./scripts/package-macos.sh` | `Atum.app` | `dev.atum.desktop` |
+| 调试版 | `./scripts/package-macos.sh debug` | `Atum Debug.app` | `dev.atum.desktop.debug` |
 
 应用内的命令行程序位于 `Atum.app/Contents/MacOS/atum`。若已将应用安装到“应用程序”，可以运行以下命令。
 

@@ -63,7 +63,11 @@ def cargo_notices(packages, destination):
             output.write(f"\n\n[{digest}]\n{texts[digest]}")
 
 
-def main(artifacts):
+def main(artifacts, profile):
+    name, bundle_id = {
+        "release": ("Atum", "dev.atum.desktop"),
+        "debug": ("Atum Debug", "dev.atum.desktop.debug"),
+    }[profile]
     built = set()
     binary = None
     with artifacts.open() as stream:
@@ -91,9 +95,9 @@ def main(artifacts):
     ], cwd=ROOT))
     packages = {p["id"]: p for p in metadata["packages"]}
     version = packages[atum_id]["version"]
-    destination = binary.with_name("Atum.app")
+    destination = binary.with_name(f"{name}.app")
     with tempfile.TemporaryDirectory(dir=binary.parent) as temporary:
-        app = Path(temporary) / "Atum.app"
+        app = Path(temporary) / destination.name
         contents = app / "Contents"
         executable_dir = contents / "MacOS"
         resources = contents / "Resources"
@@ -103,8 +107,9 @@ def main(artifacts):
         shutil.copy2(binary, executable_dir / "atum")
         info = {
             "CFBundleExecutable": "atum",
-            "CFBundleIdentifier": "dev.atum.desktop",
-            "CFBundleName": "Atum",
+            "CFBundleIdentifier": bundle_id,
+            "CFBundleName": name,
+            "CFBundleDisplayName": name,
             "CFBundleIconFile": "Atum.icns",
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": version,
@@ -133,4 +138,4 @@ def main(artifacts):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), sys.argv[2])

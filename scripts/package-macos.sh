@@ -14,4 +14,4 @@ esac
 artifacts=$(mktemp)
 trap 'rm -f "$artifacts"' EXIT
 cargo build --locked --bin atum --message-format=json-render-diagnostics "$@" > "$artifacts"
-python3 scripts/bundle-macos.py "$artifacts"
+python3 scripts/bundle-macos.py "$artifacts" "$profile"
