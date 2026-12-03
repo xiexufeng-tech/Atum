@@ -5,6 +5,7 @@ pub(crate) struct EffortPage {
     pub menu: Menu,
     pub focus: usize,
     pub more: Option<usize>,
+    pub more_selected: bool,
     pub session_only: bool,
     pub advanced: bool,
 }
@@ -83,6 +84,33 @@ impl NativeFrame {
         }
     }
 
+    /// agy previews the focused model's effort. The caller must confirm that model is current.
+    pub fn agy_selected_effort(&self) -> Option<String> {
+        let track = self
+            .rows
+            .iter()
+            .rposition(|s| s.starts_with("Effort ") && s.contains('◂') && s.contains('▸'))?;
+        let row = &self.rows[track];
+        if row.matches('◉').count() != 1 {
+            return None;
+        }
+        let pointer =
+            usize::from(*self.indents.get(track)?) + row.split_once('◉')?.0.chars().count();
+        let labels = self.rows.get(track + 1)?;
+        let offset = usize::from(*self.indents.get(track + 1)?);
+        for (start, _) in labels.match_indices(|c: char| !c.is_whitespace()) {
+            if start != 0 && !labels[..start].ends_with(char::is_whitespace) {
+                continue;
+            }
+            let label = labels[start..].split_whitespace().next()?;
+            let column = offset + labels[..start].chars().count();
+            if (column..column + label.len()).contains(&pointer) {
+                return effort_value(label).map(str::to_owned);
+            }
+        }
+        None
+    }
+
     fn codex_effort(&self, model: &str) -> Option<EffortPage> {
         let footer = self.rows.last()?;
         if !footer.split(" · ").any(|s| s == "esc back") {
@@ -97,6 +125,7 @@ impl NativeFrame {
         let mut menu = menu(&title);
         let mut focus = None;
         let mut more = None;
+        let mut more_selected = false;
         for line in &self.rows[header + 1..self.rows.len() - 1] {
             let Some((focused, text)) = numbered(line) else {
                 continue;
@@ -112,6 +141,7 @@ impl NativeFrame {
                 Some("More reasoning…" | "More reasoning...")
             ) {
                 more = Some(menu.options.len());
+                more_selected = label.contains("(current)");
                 continue;
             }
             // The navigation entry follows all actual levels.
@@ -132,6 +162,7 @@ impl NativeFrame {
             menu,
             focus: focus?,
             more,
+            more_selected,
             advanced,
             session_only: footer.split(" · ").any(|s| s == "s session"),
         })
@@ -187,6 +218,7 @@ impl NativeFrame {
             menu,
             focus: focus?,
             more: None,
+            more_selected: false,
             advanced: false,
             session_only: footer
                 .split('·')

@@ -2178,6 +2178,19 @@ impl TerminalState {
         })
     }
 
+    pub(crate) fn has_pending_prompt(&self, native: &crate::codex_transcript::Inspection) -> bool {
+        self.pending_prompt.as_ref().is_some_and(|pending| {
+            !pending.failed.load(std::sync::atomic::Ordering::Acquire)
+                && self
+                    .last_agent_completion_seq
+                    .is_none_or(|completed| completed <= pending.state_seq)
+                && !native
+                    .last_reply
+                    .as_ref()
+                    .is_some_and(|reply| Some(&reply.id) != pending.reply_id.as_ref())
+        })
+    }
+
     pub fn managed_agent_interactive_ready(&self) -> bool {
         self.managed_agent
             .is_some_and(|managed| matches!(managed.phase, ManagedAgentPhase::Active))

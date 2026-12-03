@@ -575,7 +575,7 @@ fn has_ready_composer(
 
 // On platforms without a native recording, the thread's navigation footer
 // distinguishes the initialized UI from the splash with only "? for shortcuts".
-fn codex_thread_footer(screen: &str) -> bool {
+pub(super) fn codex_thread_footer(screen: &str) -> bool {
     screen
         .lines()
         .rev()
@@ -626,19 +626,9 @@ fn inspect_agent(
                     .unwrap_or_else(|| "interactive_input_required".into())
             })
         });
-    let pending = terminal.pending_prompt.as_ref().is_some_and(|pending| {
-        !pending.failed.load(std::sync::atomic::Ordering::Acquire)
-            && agent
-                .completion_seq
-                .is_none_or(|completed| completed <= pending.state_seq)
-            && !native
-                .last_reply
-                .as_ref()
-                .is_some_and(|reply| Some(&reply.id) != pending.reply_id.as_ref())
-    });
     let busy = agent.agent_status == AgentStatus::Working
         || native.busy
-        || pending
+        || terminal.has_pending_prompt(&native)
         || detection
             .as_ref()
             .is_some_and(|d| d.visible_working && d.state == crate::detect::AgentState::Working);

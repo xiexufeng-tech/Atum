@@ -649,12 +649,26 @@ impl TerminalRuntime {
         self.0.native_frame()
     }
 
+    pub(crate) fn native_status_frame(&self) -> Option<crate::pane::native_control::NativeFrame> {
+        self.0.native_status_frame()
+    }
+
+    pub(crate) fn replay_native_input(
+        &self,
+        binding: &str,
+        frame: &crate::pane::native_control::NativeFrame,
+        bytes: Bytes,
+    ) -> Result<(), &'static str> {
+        self.0.replay_native_input(binding, frame, bytes)
+    }
+
     pub(crate) fn native_write(
         &self,
+        binding: Option<&str>,
         frame: &crate::pane::native_control::NativeFrame,
         bytes: Vec<u8>,
     ) -> Result<(), &'static str> {
-        self.0.native_write(frame, bytes)
+        self.0.native_write(binding, frame, bytes)
     }
 
     pub(crate) fn chat_input_time(&self) -> Option<std::time::Instant> {

@@ -807,6 +807,38 @@ fn chat_controls_set_model_effort_and_permission_without_submitting_the_draft() 
 }
 
 #[test]
+fn empty_conversation_updates_setting_labels_without_user_input() {
+    let mut shell = state();
+    let mut snapshot = projected();
+    let chat = snapshot.panes[0].codex_chat.as_mut().unwrap();
+    chat.messages.clear();
+    chat.control = Some(crate::api::schema::AgentControlState {
+        model: None,
+        permission: None,
+        effort: None,
+        ..control_state()
+    });
+    for ready in [false, true] {
+        if ready {
+            snapshot.panes[0].codex_chat.as_mut().unwrap().control = Some(control_state());
+        }
+        shell.set_snapshot(Box::new(snapshot.clone()));
+        let screen = frame_rows(&shell.compose(106, 20).unwrap())
+            .join("")
+            .replace(' ', "");
+        let panel = shell.desktop_chat_panels(106, 20).remove(0);
+        assert!(panel.messages.is_empty());
+        let bar = panel.controls.unwrap();
+        use crate::api::schema::AgentControlKind::{Effort, Model, Permission};
+        for kind in [Model, Effort, Permission] {
+            let label = bar.label(kind);
+            assert_eq!(label.contains("未确认"), !ready);
+            assert!(screen.contains(&label.replace(' ', "")), "{label}");
+        }
+    }
+}
+
+#[test]
 fn chat_effort_shows_session_value_and_disables_all_entry_points_when_read_only() {
     use crate::api::schema::AgentControlKind;
     use crate::client::chat_controls::ChatControlAction;

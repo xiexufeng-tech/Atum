@@ -3733,6 +3733,23 @@ impl PaneRuntime {
     }
 
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        if !bytes.is_empty() && !matches!(&bytes[..], b"\x1b[I" | b"\x1b[O") {
+            if let Some(input) = self.startup_input() {
+                let mut input = input.lock().unwrap();
+                if input.len().saturating_add(bytes.len()) > 1024 * 1024 {
+                    return Err(mpsc::error::TrySendError::Full(bytes));
+                }
+                input.extend_from_slice(&bytes);
+                return Ok(());
+            }
+        }
+        self.try_send_immediate_bytes(bytes)
+    }
+
+    fn try_send_immediate_bytes(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         let revision = (self.codex_chat_active()
             && codex_composer::input_may_edit_composer(&bytes))
         .then(|| self.content_seq());
@@ -3775,6 +3792,12 @@ impl PaneRuntime {
         delay: std::time::Duration,
         deadline: Option<std::time::Instant>,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
+        if self.startup_input().is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "正在读取原生设置",
+            ));
+        }
         let revision = self.codex_chat_active().then(|| self.content_seq());
         let receiver = self
             .io

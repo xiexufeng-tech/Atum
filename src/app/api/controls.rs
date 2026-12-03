@@ -1,5 +1,6 @@
 //! Drive one native dialog per terminal. Every write is tied to the current live frame.
 mod effort;
+mod startup;
 use super::responses::{encode_error, encode_error_body, encode_success};
 use crate::api::schema::*;
 use crate::app::App;
@@ -18,6 +19,7 @@ type Reply = std::sync::mpsc::Sender<String>;
 #[derive(Default)]
 pub(in crate::app) struct Registry {
     pending: HashMap<String, Job>,
+    probes: HashMap<String, startup::Probe>,
 }
 
 struct Job {
@@ -248,6 +250,7 @@ fn sign(menu: &mut Menu, identity: &str, kind: Kind) {
 impl App {
     pub(crate) fn control_pending(&self, terminal_id: &str) -> bool {
         self.native_control.pending.contains_key(terminal_id)
+            || self.native_control.probes.contains_key(terminal_id)
     }
     pub(crate) fn chat_control_state(
         &self,
@@ -256,7 +259,9 @@ impl App {
         busy: bool,
     ) -> State {
         let empty = NativeFrame {
+            screen_rows: Vec::new(),
             revision: 0,
+            cursor_row: None,
             input: 0,
             rows: Vec::new(),
             indents: Vec::new(),
@@ -391,11 +396,7 @@ impl App {
             ));
             return false;
         }
-        if self
-            .native_control
-            .pending
-            .contains_key(&target.terminal_id)
-        {
+        if self.control_pending(&target.terminal_id) {
             return fail("control_busy", "原生菜单正在处理另一个操作");
         }
         let Some(frame) = runtime.native_frame() else {
@@ -476,6 +477,10 @@ impl App {
     }
 
     pub(in crate::app) fn poll_native_control(&mut self, key: &str) {
+        if let Some(probe) = self.native_control.probes.remove(key) {
+            self.poll_native_settings_probe(key, probe);
+            return;
+        }
         let Some(mut job) = self.native_control.pending.remove(key) else {
             return;
         };
@@ -585,14 +590,7 @@ impl App {
         match result {
             Ok(Step::Wait) => {
                 self.native_control.pending.insert(key.into(), job);
-                let tx = self.event_tx.clone();
-                let key = key.to_owned();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(45)).await;
-                    let _ = tx
-                        .send(crate::events::AppEvent::NativeControlPoll(key))
-                        .await;
-                });
+                self.schedule_native_control_poll(key);
             }
             Ok(Step::Done(control)) => {
                 let _ = job.reply.send(encode_success(
@@ -613,6 +611,16 @@ impl App {
             }
         }
     }
+    fn schedule_native_control_poll(&self, key: &str) {
+        let tx = self.event_tx.clone();
+        let key = key.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            let _ = tx
+                .send(crate::events::AppEvent::NativeControlPoll(key))
+                .await;
+        });
+    }
 }
 
 impl Job {
@@ -622,7 +630,7 @@ impl Job {
         frame: &NativeFrame,
         bytes: Vec<u8>,
     ) -> Result<Step, &'static str> {
-        runtime.native_write(frame, bytes)?;
+        runtime.native_write(self.binding.as_deref(), frame, bytes)?;
         self.previous = Some(frame.revision);
         Ok(Step::Wait)
     }
@@ -631,11 +639,12 @@ impl Job {
         if matches!(self.phase, Phase::Picker | Phase::Confirm | Phase::Close)
             && frame.picker(self.provider, self.kind).is_some()
         {
-            let _ = runtime.native_write(frame, vec![27]);
+            let _ = runtime.native_write(self.binding.as_deref(), frame, vec![27]);
         } else if matches!(self.phase, Phase::Slash) {
             let cmd = phase_command(self.kind);
             if exact_draft(frame, self.provider, cmd) {
-                let _ = runtime.native_write(frame, vec![0x15]); // Ctrl+U clears only our exact draft.
+                let _ = runtime.native_write(self.binding.as_deref(), frame, vec![0x15]);
+                // Ctrl+U clears only our exact draft.
             }
         }
     }

@@ -76,6 +76,7 @@ use crate::server::terminal_attach::paste_payload_for_runtime;
 
 mod bootstrap;
 mod chat_images;
+mod chat_settings;
 mod managed_files;
 pub(crate) use chat_images::PendingChatImages;
 pub(crate) use managed_files::FilePrompt;
@@ -235,6 +236,7 @@ pub struct HeadlessServer {
     terminal_attach_owners: HashMap<String, u64>,
     /// Keep concurrent senders from editing the composer during attachment staging.
     chat_file_bindings: HashSet<String>,
+    chat_settings: chat_settings::SettingsProbes,
     /// Deferred application-history reads currently driving alternate-screen viewports.
     pending_alt_screen_reads: Vec<crate::server::alt_screen_read::PendingAltScreenRead>,
     /// Reads waiting for an alternate-screen traversal of the same terminal to finish.
@@ -387,6 +389,7 @@ impl HeadlessServer {
             server_config_diagnostic_without_keybindings,
             terminal_attach_owners: HashMap::new(),
             chat_file_bindings: HashSet::new(),
+            chat_settings: Default::default(),
             pending_alt_screen_reads: Vec::new(),
             deferred_alt_screen_reads: Vec::new(),
             next_activity_stamp: 1,
@@ -970,6 +973,7 @@ impl HeadlessServer {
         });
         let was_foreground = self.foreground_client_id == Some(client_id);
         let removed = self.clients.remove(&client_id);
+        self.chat_settings.disconnect(client_id);
         self.tab_geometry_controllers
             .retain(|_, controller_id| *controller_id != client_id);
         if let Some(mut removed) = removed {
@@ -1294,12 +1298,7 @@ impl HeadlessServer {
         runtime: &crate::terminal::TerminalRuntime,
         require_idle: bool,
     ) -> Result<(), (&'static str, String)> {
-        if (text.trim().is_empty() && !has_files)
-            || text.len() > protocol::MAX_CHAT_INPUT
-            || text
-                .chars()
-                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
-        {
+        if !valid_chat_text(text, has_files) {
             return Err((
                 "invalid_input",
                 "消息为空、超过 64 KiB 或包含终端控制字符。".into(),
@@ -2522,19 +2521,8 @@ impl HeadlessServer {
                     },
                 )
             }
-            ServerEvent::CodexChatSubmit {
-                client_id,
-                mut request,
-            } => {
-                if request.images.is_empty() {
-                    let error = self.submit_codex_chat(client_id, &request).err();
-                    self.chat_receipt(client_id, request, error);
-                } else {
-                    match self.start_chat_images(client_id, &mut request) {
-                        Ok(pending) => self.poll_chat_images(client_id, request, pending),
-                        Err(error) => self.chat_receipt(client_id, request, Some(error)),
-                    }
-                }
+            ServerEvent::CodexChatSubmit { client_id, request } => {
+                self.accept_chat_submit(client_id, request);
                 false
             }
             ServerEvent::ManagedFilePrompt { job, pending } => {
@@ -3549,6 +3537,7 @@ impl HeadlessServer {
 
         // No resize polling needed — server has no terminal.
         // Client resize messages drive size changes instead.
+        changed |= self.probe_visible_chat_settings(now);
 
         if self
             .app
@@ -3647,6 +3636,14 @@ impl HeadlessServer {
         }
         changed
     }
+}
+
+fn valid_chat_text(text: &str, has_files: bool) -> bool {
+    (!text.trim().is_empty() || has_files)
+        && text.len() <= protocol::MAX_CHAT_INPUT
+        && !text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
 }
 
 fn client_pane_input_releases_press(event: &protocol::ClientPaneInputEvent) -> bool {

@@ -794,7 +794,9 @@ async fn follow(
                 || (reader.candidates.is_empty() && state.binding.last_session.is_none());
             let live = state.live.as_mut().unwrap();
             live.ready = ready;
-            live.codex_thread_started = log.thread_started();
+            let thread_started = log.thread_started();
+            let startup_changed = live.codex_thread_started != thread_started;
+            live.codex_thread_started = thread_started;
             let settings = log.settings(&reader.settings);
             let settings_changed = settings != live.codex_settings;
             live.codex_settings = settings;
@@ -822,7 +824,13 @@ async fn follow(
                 }
             }
             let registration = indexed.source(&live.chat.binding, reader.selected_source());
-            if changed || switched || refresh_preview || turn_changed || settings_changed {
+            if changed
+                || switched
+                || refresh_preview
+                || turn_changed
+                || settings_changed
+                || startup_changed
+            {
                 state.revision += 1;
                 dirty.request_generic();
                 wake.notify_one();

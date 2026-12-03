@@ -1,5 +1,6 @@
 //! Read the active native dialog. Only the current application screen is actionable.
 mod effort;
+mod status;
 use super::{codex_question::Row, PaneRuntime};
 use crate::api::schema::{
     AgentControlKind as Kind, AgentControlMenu as Menu, AgentControlOption as Choice,
@@ -18,14 +19,17 @@ pub(crate) fn token(value: impl Hash) -> String {
 #[derive(Clone)]
 pub(crate) struct NativeFrame {
     pub revision: u64,
+    pub cursor_row: Option<usize>,
     pub input: u64,
     pub rows: Vec<String>,
     pub indents: Vec<u16>,
+    pub screen_rows: Vec<usize>,
 }
 
 #[derive(Default)]
 pub(crate) struct Memory {
     pub identity: String,
+    pub startup_input: std::sync::Weak<std::sync::Mutex<Vec<u8>>>,
     pub observed: std::collections::HashMap<Kind, String>,
     pub recorded: std::collections::HashMap<Kind, String>,
     pub effort_read_only_model: Option<String>,
@@ -70,6 +74,19 @@ impl PaneRuntime {
             frame.input = self.control_input.get();
             return Some(frame);
         }
+        let frame = self.read_native_frame(0)?;
+        self.control_memory.borrow_mut().frame = Some(frame.clone());
+        Some(frame)
+    }
+
+    pub(crate) fn native_status_frame(&self) -> Option<NativeFrame> {
+        let _guard = self.content_write_lock.lock().ok()?;
+        // On narrow terminals the top of the /status card scrolls off screen
+        // before the command completes. The reader verifies its original row.
+        self.read_native_frame(64)
+    }
+
+    fn read_native_frame(&self, history_rows: usize) -> Option<NativeFrame> {
         let core = self.terminal.ghostty.core.lock().ok()?;
         let term = &core.terminal;
         if term
@@ -80,38 +97,80 @@ impl PaneRuntime {
         }
         let start = term.scrollback_rows().ok()?;
         let end = start + usize::from(term.rows().ok()?);
+        let cursor_y = term.cursor_y().ok().map(|y| start + usize::from(y));
+        let mut cursor_row = None;
         let mut rows = Vec::new();
         let mut indents = Vec::new();
-        for y in start..end {
+        let mut screen_rows = Vec::new();
+        for y in start.saturating_sub(history_rows)..end {
             let row = Row::read(term, y)?;
             let text = row.text.replace('\u{a0}', " ");
             if !text.is_empty() {
+                if history_rows != 0 {
+                    screen_rows.push(y);
+                }
+                if cursor_y == Some(y) {
+                    cursor_row = Some(rows.len());
+                }
                 indents.push(row.indent.unwrap_or(0));
                 rows.push(text);
             }
         }
-        let frame = NativeFrame {
+        Some(NativeFrame {
             revision: self.content_seq(),
+            cursor_row,
             input: self.control_input.get(),
             rows,
             indents,
-        };
-        self.control_memory.borrow_mut().frame = Some(frame.clone());
-        Some(frame)
+            screen_rows,
+        })
+    }
+
+    pub(super) fn startup_input(&self) -> Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>> {
+        let memory = self.control_memory.borrow();
+        let queue = memory.startup_input.upgrade()?;
+        (self.native_binding().as_deref() == Some(&memory.identity)).then_some(queue)
+    }
+
+    pub(crate) fn replay_native_input(
+        &self,
+        binding: &str,
+        frame: &NativeFrame,
+        bytes: bytes::Bytes,
+    ) -> Result<(), &'static str> {
+        self.write_on_native_frame(Some(binding), frame, || {
+            self.try_send_immediate_bytes(bytes)
+                .map_err(|_| "无法向原生终端发送输入")
+        })
     }
 
     pub(crate) fn native_write(
         &self,
+        binding: Option<&str>,
         frame: &NativeFrame,
         bytes: Vec<u8>,
     ) -> Result<(), &'static str> {
+        self.write_on_native_frame(binding, frame, || {
+            self.io
+                .try_send_bytes(bytes.into())
+                .map_err(|_| "无法向原生终端发送输入")
+        })
+    }
+
+    fn write_on_native_frame(
+        &self,
+        binding: Option<&str>,
+        frame: &NativeFrame,
+        write: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
         let _guard = self.content_write_lock.lock().map_err(|_| "终端已关闭")?;
+        if binding.is_some_and(|expected| self.native_binding().as_deref() != Some(expected)) {
+            return Err("当前会话已切换");
+        }
         if frame.revision != self.content_seq() || frame.input != self.control_input.get() {
             return Err("原生界面已变化，请重试");
         }
-        self.io
-            .try_send_bytes(bytes.into())
-            .map_err(|_| "无法向原生终端发送输入")
+        write()
     }
 }
 
@@ -129,6 +188,28 @@ fn marked(row: &str) -> (bool, &str) {
         }
     }
     (false, row)
+}
+
+fn codex_status_permission(status: &str) -> Option<&'static str> {
+    // Codex lets users display the sandbox and approval mode independently
+    // and in either order. A single badge cannot identify the native preset.
+    let fields = status.split(" · ");
+    let mut profiles = fields
+        .clone()
+        .filter(|field| matches!(*field, "Workspace" | "Read Only" | "Full Access"));
+    let mut approvals =
+        fields.filter(|field| matches!(*field, "Ask for approval" | "Approve for me" | "never"));
+    let (profile, approval) = (profiles.next()?, approvals.next()?);
+    if profiles.next().is_some() || approvals.next().is_some() {
+        return None;
+    }
+    match (profile, approval) {
+        ("Workspace", "Ask for approval") => Some("Ask for approval"),
+        ("Workspace", "Approve for me") => Some("Approve for me"),
+        ("Read Only", "Ask for approval" | "Approve for me") => Some("Read Only"),
+        ("Full Access", "never") => Some("Full Access"),
+        _ => None,
+    }
 }
 
 fn numbered(row: &str) -> Option<(bool, &str)> {
@@ -394,6 +475,13 @@ impl NativeFrame {
                 if let Some(prompt) = self.rows.iter().rposition(|s| {
                     s.starts_with("› ") || s.starts_with("» ") || s == "›" || s == "»"
                 }) {
+                    if self.cursor_row == Some(prompt) && self.rows.len() <= prompt + 3 {
+                        permission = self
+                            .rows
+                            .get(prompt + 1)
+                            .and_then(|line| codex_status_permission(line))
+                            .map(str::to_owned);
+                    }
                     model = self.rows[prompt + 1..].iter().take(2).find_map(|line| {
                         let (left, directory) = line.split_once(" · ")?;
                         if directory.is_empty() || left.starts_with(['←', '›']) {
@@ -623,7 +711,9 @@ mod tests {
 
     fn frame(text: &str) -> NativeFrame {
         NativeFrame {
+            screen_rows: (0..text.lines().count()).collect(),
             revision: 2,
+            cursor_row: None,
             input: 0,
             indents: text
                 .lines()
@@ -637,6 +727,52 @@ mod tests {
                 .map(str::to_owned)
                 .collect(),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_keys_wait_for_the_same_session_and_stable_frame() {
+        use bytes::Bytes;
+        use std::sync::{Arc, Mutex};
+        let (runtime, mut pty) = PaneRuntime::test_with_channel(80, 24);
+        let pid = std::process::id();
+        let dirty = Arc::new(crate::render_signal::RenderSignal::new());
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let observe = |process| {
+            runtime
+                .codex_chat
+                .observe(pid, process, &dirty, &wake, &runtime.content_seq)
+        };
+        observe(Some((Provider::Codex, pid)));
+        let binding = runtime.native_binding().unwrap();
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        runtime.native_memory(&binding).startup_input = Arc::downgrade(&queue);
+        runtime
+            .try_send_bytes(Bytes::from_static(b"hello"))
+            .unwrap();
+        runtime.try_send_bytes(Bytes::from_static(b"\r")).unwrap();
+        assert!(pty.try_recv().is_err());
+        let keys = Bytes::copy_from_slice(&queue.lock().unwrap());
+        assert_eq!(&keys[..], b"hello\r");
+        let mut stale = runtime.native_frame().unwrap();
+        stale.revision = stale.revision.wrapping_add(1);
+        assert!(runtime
+            .replay_native_input(&binding, &stale, keys.clone())
+            .is_err());
+        assert!(pty.try_recv().is_err());
+        runtime
+            .replay_native_input(&binding, &runtime.native_frame().unwrap(), keys.clone())
+            .unwrap();
+        assert_eq!(pty.try_recv().unwrap(), keys);
+        observe(None);
+        assert!(runtime.startup_input().is_none());
+        assert!(runtime
+            .replay_native_input(&binding, &runtime.native_frame().unwrap(), keys)
+            .is_err());
+        assert!(pty.try_recv().is_err());
+        drop(queue);
+        runtime.try_send_bytes(Bytes::from_static(b"new")).unwrap();
+        assert_eq!(&pty.try_recv().unwrap()[..], b"new");
     }
 
     #[test]
@@ -674,6 +810,34 @@ mod tests {
         let state = idle.state(Provider::Codex, "a");
         assert_eq!(state.model.as_deref(), Some("gpt-6.2-astra"));
         assert_eq!(state.effort.as_deref(), Some("ultra"));
+    }
+
+    #[test]
+    fn codex_status_permission_needs_both_native_badges_in_the_composer_footer() {
+        for (status, expected) in [
+            (
+                "GPT-6.2-Astra high fast · Workspace · Ask for approval",
+                Some("Ask for approval"),
+            ),
+            ("Workspace · Approve for me", Some("Approve for me")),
+            ("Ask for approval · Read Only", Some("Read Only")),
+            ("never · Full Access", Some("Full Access")),
+            ("Workspace", None),
+            ("Full Access · Ask for approval", None),
+            ("Workspace · Read Only · Ask for approval", None),
+        ] {
+            let mut frame = frame(&format!(
+                "› Ask Codex to do anything\n{status}\n← for agents · ? for shortcuts"
+            ));
+            frame.cursor_row = Some(0);
+            assert_eq!(
+                frame.state(Provider::Codex, "a").permission.as_deref(),
+                expected
+            );
+        }
+        let mut frame = frame("› earlier request\nWorkspace · Ask for approval");
+        frame.cursor_row = Some(1);
+        assert!(frame.state(Provider::Codex, "a").permission.is_none());
     }
 
     #[test]

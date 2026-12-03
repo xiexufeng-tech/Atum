@@ -56,12 +56,10 @@ impl ControlBar {
     pub fn label(&self, kind: AgentControlKind) -> String {
         let (name, value) = match kind {
             AgentControlKind::Model => ("模型", self.model.as_deref()),
-            AgentControlKind::Effort => {
-                ("思考程度", Some(self.effort.as_deref().unwrap_or("未确认")))
-            }
+            AgentControlKind::Effort => ("思考程度", self.effort.as_deref()),
             AgentControlKind::Permission => ("权限", self.permission.as_deref()),
         };
-        value.map_or_else(|| name.to_owned(), |value| format!("{name} {value}"))
+        format!("{name} {}", value.unwrap_or("未确认"))
     }
 
     pub fn can_open(&self, kind: AgentControlKind) -> bool {
