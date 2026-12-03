@@ -60,8 +60,8 @@ atum api schema --json
 `atum agent run` 可以在指定目录启动 Codex、Claude Code 或 agy。Agent 就绪后，命令输出一行 JSON 并退出。关闭调用它的终端后，会话继续运行。整个过程无需打开 Atum 窗口或选择窗格。
 
 ```sh
-atum agent run --agent agy --cwd ./project
-atum agent run --agent claude --cwd ./project --model sonnet "检查当前改动"
+atum agent run --agent agy --cwd ./project --effort high
+atum agent run --agent claude --cwd ./project --model sonnet --effort high "检查当前改动"
 ```
 
 成功回执包含 `ok: true` 和 `session_id`。拿到 Agent 原生会话 ID 后，回执也包含 `agent_session_id`。后续命令使用 Atum 的 `session_id`。以下示例用 `jq` 保存该 ID。
@@ -74,16 +74,22 @@ atum agent status "$id"
 
 `send` 在消息提交后返回。`status` 返回 `state` 和 `last_reply`。处理消息时状态为 `working`，需要人工处理时为 `blocked`。第一条完整回复到达前，`last_reply` 为 `null`。运行或发送失败时，命令输出包含 `error.code` 和 `error.message` 的 JSON，并返回非零退出码。收到 `busy` 时，等待当前任务完成后再发送。
 
-用 `--file` 添加本地文件。重复传入该参数可以发送多个文件。路径相对于运行 Atum 命令时的目录解析。`agent options` 返回当前 Agent 可用的模型和权限模式。将选项的 `value` 传给 `agent set` 即可在原会话中切换。
+用 `--file` 添加本地文件。重复传入该参数可以发送多个文件。路径相对于运行 Atum 命令时的目录解析。
+
+`agent options` 返回模型菜单 `models`、权限菜单 `permission_modes` 和当前模型的思考程度菜单 `effort_levels`。每个菜单的 `options` 列出原生选项。将所选项的 `value` 传给 `agent set`，每次更改一项。切换模型后，请重新查询该模型支持的档位。思考程度只读时，`effort_levels` 为 `null`，`effort_read_only_reason` 会说明原因。
 
 ```sh
 atum agent send "$id" --file "./资料/接口说明.md" --file ./example.json "对照这两个文件检查接口"
 atum agent options "$id"
 atum agent set "$id" --model "$model"
+atum agent options "$id"
+atum agent set "$id" --effort "$effort"
 atum agent set "$id" --permission-mode "$mode"
 ```
 
-启动时也可传入 `--file`、`--model` 和 `--permission-mode`。遇到原生授权请求时，`agent status` 的 `approval` 包含操作说明、请求标识 `token` 和选项列表。选定允许或拒绝后，把该选项的 `value` 与本次请求标识一起提交。
+启动时可同时传入 `--file`、`--model`、`--effort` 和 `--permission-mode`。Atum 在提交首条消息前应用设置。agy 的思考程度在运行中只读。要指定档位，请在 `agent run --agent agy` 时传入 `--effort`。
+
+遇到原生授权请求时，`agent status` 的 `approval` 包含操作说明、请求标识 `token` 和选项列表。选定允许或拒绝后，把该选项的 `value` 与本次请求标识一起提交。
 
 ```sh
 atum agent approve "$id" --request "$token" --choice "$value"
@@ -91,7 +97,7 @@ atum agent approve "$id" --request "$token" --choice "$value"
 
 若启动时选择的权限模式需要原生二次确认，`run` 返回会话 ID、`state: "blocked"` 和 `prompt_submitted: false`。答复审批后，用 `send` 发送首条消息及附件。任务完成后，用 `atum agent stop "$id"` 停止会话。
 
-`status` 的 `model` 和 `permission_mode` 是当前会话已报告的值。原生会话尚未报告某项设置时，该字段为 `null`。
+`status` 的 `model`、`effort` 和 `permission_mode` 是当前会话已报告的值。原生会话尚未报告某项设置时，该字段为 `null`。
 
 省略 `--cwd` 时使用当前目录。省略 `--model` 时使用 Agent 自身的配置。正式版和调试版分别管理各自的会话。
 
@@ -107,7 +113,7 @@ atum agent approve "$id" --request "$token" --choice "$value"
 
 在 `atum --terminal` 中按 F6 聚焦 Chat。使用「＋」输入文件路径，也可以拖入文件或粘贴绝对路径。Ctrl+V 可以添加剪贴板中的图片。输入框为空时，按退格键移除最后一个附件。
 
-**模型和权限。** 点击「模型」或「权限」查看当前 Agent 提供的选项。终端 Chat 可使用 F7 和 F8。切换会保留当前对话。如果 Agent 同时更新后续会话的默认值，菜单会标出作用范围。遇到逐次审批时，Chat 显示原生请求与选项。可在 Chat 或左侧终端完成审批。
+**模型、权限和思考程度。** 在终端 Chat 中，F7 打开模型菜单，F8 打开权限菜单。思考程度控件显示当前档位。支持切换时，点击控件或按 F9 可查看当前模型的可选档位。切换思考程度只影响当前会话。切换模型时，如果 Agent 同时更新新会话的默认模型，菜单会标出作用范围。遇到逐次审批时，Chat 显示原生请求与选项。可在 Chat 或左侧终端完成审批。
 
 **Claude Code 提问。** Claude Code 调用 `AskUserQuestion` 时，左右两侧会显示同一道题。点击任意一侧的选项即可作答。多选题可以逐项勾选或取消，再选择提交。若出现复核页，确认答案后选择 `Submit answers`。Claude Code 收到整组答案后会继续对话。选择自定义选项可以输入自己的答案。
 

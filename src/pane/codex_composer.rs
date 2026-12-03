@@ -176,15 +176,19 @@ fn attachment_editor_at_cursor(
         return None;
     }
     let y = terminal.scrollback_rows().ok()? + usize::from(terminal.cursor_y().ok()?);
-    let prompt = match provider {
-        ChatProvider::Codex => '›',
-        ChatProvider::Claude => '❯',
+    let prompts: &[char] = match provider {
+        ChatProvider::Codex => &['›', '»'],
+        ChatProvider::Claude => &['❯'],
         ChatProvider::Antigravity => return None,
     };
     let mut parts = Vec::new();
     for row_y in (y.saturating_sub(12)..=y).rev() {
         let row = Row::read(terminal, row_y)?;
-        if row.indent == Some(0) && row.text.starts_with(prompt) {
+        if let Some(body) = row
+            .text
+            .strip_prefix(prompts)
+            .filter(|_| row.indent == Some(0))
+        {
             if provider == ChatProvider::Codex && (!row.first_style.bold || row.first_style.faint) {
                 return None;
             }
@@ -194,7 +198,7 @@ fn attachment_editor_at_cursor(
                     return None;
                 }
             }
-            parts.push(row.text[prompt.len_utf8()..].to_owned());
+            parts.push(body.to_owned());
             let compact: String = parts
                 .iter()
                 .rev()
@@ -288,7 +292,7 @@ fn empty_composer(render: &RenderState) -> Option<bool> {
         match col {
             0 => {
                 let style = cells.style().ok()?;
-                if text != "›" || !style.bold || style.faint {
+                if !matches!(text.as_str(), "›" | "»") || !style.bold || style.faint {
                     return Some(false);
                 }
             }
@@ -430,6 +434,15 @@ mod tests {
     async fn codex_composer_requires_the_live_editable_prompt() {
         let prompt = "\x1b[1m›\x1b[0m ";
         let footer = "\r\n\r\n  \x1b[1m?\x1b[0m for shortcuts";
+        let advanced = "\x1b[1m»\x1b[0m ";
+        assert!(occupied_screen(
+            &format!("{advanced}\x1b[2mAsk Codex to do anything\x1b[0m{footer}"),
+            "\x1b[1;3H"
+        ));
+        assert!(!occupied_screen(
+            &format!("{advanced}draft{footer}"),
+            "\x1b[1;3H"
+        ));
         for mode in ["", "\x1b[?1049h"] {
             let screen = |body: &str| format!("{mode}{prompt}{body}{footer}");
             assert!(occupied_screen(

@@ -32,7 +32,7 @@ impl App {
         match ev {
             AppEvent::NativeControlPoll(target) => {
                 self.poll_native_control(&target);
-                false
+                !self.control_pending(&target)
             }
             AppEvent::GitStatusRefreshed {
                 results,

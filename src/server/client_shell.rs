@@ -180,7 +180,16 @@ pub(super) fn snapshot_with_completions(
                         ChatMessage, ChatProvider, ChatRole, TurnPreview,
                     };
                     let (mut chat, preview) = runtime.codex_chat()?;
-                    chat.control = Some(app.chat_control_state(runtime, chat.provider));
+                    let busy = matches!(
+                        pane.agent_status,
+                        crate::api::schema::AgentStatus::Working
+                            | crate::api::schema::AgentStatus::Blocked
+                    );
+                    chat.control = Some(app.chat_control_state(
+                        runtime,
+                        chat.provider,
+                        busy || chat.thinking || chat.question.is_some(),
+                    ));
                     let blocked = pane.agent_status == crate::api::schema::AgentStatus::Blocked;
                     // agy's transcript can end with a user message after cancellation.
                     // Its live terminal also covers turns initiated from the left pane.

@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use clap::{Arg, ArgMatches, Command};
 use serde_json::{json, Value};
 
+use crate::api::schema::AgentControlKind;
+
 mod ops;
 mod runtime;
 
@@ -39,6 +41,7 @@ pub(crate) fn is_command(name: &str) -> bool {
 pub(super) fn commands() -> [Command; 7] {
     let id = || Arg::new("id").value_name("SESSION_ID").required(true);
     let model = || Arg::new("model").long("model").value_name("MODEL");
+    let effort = || Arg::new("effort").long("effort").value_name("LEVEL");
     let permission = || {
         Arg::new("permission-mode")
             .long("permission-mode")
@@ -69,6 +72,7 @@ pub(super) fn commands() -> [Command; 7] {
                     .value_hint(clap::ValueHint::DirPath),
             )
             .arg(model())
+            .arg(effort())
             .arg(permission())
             .arg(files())
             .arg(
@@ -86,16 +90,17 @@ pub(super) fn commands() -> [Command; 7] {
                     .required_unless_present("file"),
             ),
         Command::new("options")
-            .about("List native models and permission modes")
+            .about("List native models, reasoning effort levels and permission modes")
             .arg(id()),
         Command::new("set")
             .about("Change one setting in a running session")
             .arg(id())
             .arg(model())
+            .arg(effort())
             .arg(permission())
             .group(
                 clap::ArgGroup::new("setting")
-                    .args(["model", "permission-mode"])
+                    .args(["model", "effort", "permission-mode"])
                     .required(true),
             ),
         Command::new("approve")
@@ -190,7 +195,17 @@ fn execute(name: &str, args: &ArgMatches) -> Result<Value, Error> {
     }
     let mut reply = match name {
         "options" => ops::options(&session)?,
-        "set" => ops::set(&session, arg("model"), arg("permission-mode"))?,
+        "set" => {
+            let (kind, value) = [
+                (AgentControlKind::Model, arg("model")),
+                (AgentControlKind::Effort, arg("effort")),
+                (AgentControlKind::Permission, arg("permission-mode")),
+            ]
+            .into_iter()
+            .find_map(|(kind, value)| Some((kind, value?)))
+            .expect("one setting required");
+            ops::set(&session, kind, value, std::time::Duration::ZERO)?
+        }
         "approve" => ops::approve(&session, arg("request").unwrap(), arg("choice").unwrap())?,
         "send" => {
             let paths = attachment_paths(args)?;
@@ -248,10 +263,17 @@ fn run(args: &ArgMatches) -> Result<Value, Error> {
         validate_text(text)?;
     }
     let model = arg("model");
+    let effort = arg("effort");
     if model.is_some_and(|value| value.trim().is_empty() || value.chars().any(char::is_control)) {
         return Err(Error::new(
             "invalid_model",
             "Model must contain a name without control characters",
+        ));
+    }
+    if effort.is_some_and(|value| value.trim().is_empty() || value.chars().any(char::is_control)) {
+        return Err(Error::new(
+            "invalid_effort",
+            "Effort must be a nonempty level without control characters",
         ));
     }
     if arg("permission-mode")
@@ -264,12 +286,22 @@ fn run(args: &ArgMatches) -> Result<Value, Error> {
     }
     let mut session = runtime::Session::create(agent, &cwd)?;
     let mut reply = json!({"ok": true, "session_id": session.id()});
-    let started = ops::start(&mut session, agent, &cwd).and_then(|()| {
-        if model.is_some() {
-            ops::set(&session, model, None)?;
+    let native_effort = effort.filter(|_| agent == "agy");
+    let native_args = native_effort_args(model, native_effort);
+    let started = ops::start(&mut session, agent, &cwd, native_args).and_then(|()| {
+        let set = |kind, value| ops::set(&session, kind, value, ops::START_CONTROL_WAIT);
+        if let Some(level) = native_effort {
+            ops::verify_start_effort(&session, model, level)?;
+        } else {
+            if let Some(model) = model {
+                set(AgentControlKind::Model, model)?;
+            }
+            if let Some(effort) = effort {
+                set(AgentControlKind::Effort, effort)?;
+            }
         }
         if let Some(mode) = arg("permission-mode") {
-            let result = ops::set(&session, None, Some(mode))?;
+            let result = set(AgentControlKind::Permission, mode)?;
             if !result["approval"].is_null() {
                 reply["state"] = json!("blocked");
                 reply["approval"] = result["approval"].clone();
@@ -301,6 +333,25 @@ fn run(args: &ArgMatches) -> Result<Value, Error> {
     Ok(reply)
 }
 
+fn native_effort_args(model: Option<&str>, effort: Option<&str>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(effort) = effort {
+        if let Some(model) = model {
+            args.extend(["--model".into(), agy_model_id(model)]);
+        }
+        args.extend(["--effort".into(), effort.to_ascii_lowercase()]);
+    }
+    args
+}
+
+fn agy_model_id(name: &str) -> String {
+    // The native picker shows "Gemini 3.1 Pro". agy --model accepts "gemini-3.1-pro".
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase()
+}
+
 fn status(session: &mut runtime::Session) -> Result<Value, Error> {
     let mut snapshot = if !session.is_stopped() && session.running()? {
         let current = ops::status(session)?;
@@ -324,5 +375,51 @@ fn validate_text(text: &str) -> Result<(), Error> {
         Err(Error::new("invalid_prompt", "Message must contain text"))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effort_can_accompany_model_at_start_but_set_changes_only_one() {
+        let command = |name: &str| {
+            commands()
+                .into_iter()
+                .find(|cmd| cmd.get_name() == name)
+                .unwrap()
+        };
+        let args = command("run")
+            .try_get_matches_from([
+                "run",
+                "--agent",
+                "agy",
+                "--model",
+                "Gemini Pro",
+                "--effort",
+                "high",
+            ])
+            .unwrap();
+        assert_eq!(args.get_one::<String>("model").unwrap(), "Gemini Pro");
+        assert_eq!(args.get_one::<String>("effort").unwrap(), "high");
+        assert!(command("set")
+            .try_get_matches_from(["set", "id", "--effort", "high"])
+            .is_ok());
+        for flag in ["--model", "--permission-mode"] {
+            assert!(command("set")
+                .try_get_matches_from(["set", "id", "--effort", "high", flag, "x"])
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn agy_starts_with_both_flags_when_a_model_and_effort_are_requested() {
+        assert_eq!(
+            native_effort_args(Some("Gemini Pro"), Some("High")),
+            ["--model", "gemini-pro", "--effort", "high"]
+        );
+        assert_eq!(native_effort_args(None, Some("low")), ["--effort", "low"]);
+        assert!(native_effort_args(Some("Gemini Pro"), None).is_empty());
     }
 }

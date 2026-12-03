@@ -13,6 +13,7 @@
 pub enum AgentControlKind {
     Model,
     Permission,
+    Effort,
 }
 
 #[derive(
@@ -64,6 +65,10 @@ pub struct AgentControlState {
     pub provider: String,
     pub model: Option<String>,
     pub permission: Option<String>,
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub effort_supported: bool,
+    pub effort_read_only_reason: Option<String>,
     pub menu: Option<AgentControlMenu>,
     pub approval: Option<AgentControlMenu>,
 }

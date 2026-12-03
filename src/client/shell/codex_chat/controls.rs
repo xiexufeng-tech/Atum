@@ -7,24 +7,56 @@ use crate::client::chat_controls::ControlBar;
 
 pub(super) fn toolbar(
     bar: &ControlBar,
-    rect: Rect,
+    body: &mut Rect,
     buffer: &mut Buffer,
     style: Style,
+    muted: Style,
 ) -> Vec<(Rect, AgentControlKind)> {
-    let widths = [rect.width / 2, rect.width - rect.width / 2];
-    let mut x = rect.x;
+    let labels: Vec<_> = [
+        (7, AgentControlKind::Model),
+        (9, AgentControlKind::Effort),
+        (8, AgentControlKind::Permission),
+    ]
+    .into_iter()
+    .filter(|(_, kind)| *kind != AgentControlKind::Effort || bar.effort_supported)
+    .map(|(key, kind)| (kind, format!("F{key} {}", bar.label(kind))))
+    .collect();
+    let mut x = body.x;
+    let mut y = body.y;
+    let last_row = body.bottom() - 2;
     let mut buttons = Vec::new();
-    for (index, kind) in [AgentControlKind::Model, AgentControlKind::Permission]
-        .into_iter()
-        .enumerate()
-    {
-        let width = widths[index];
-        let button = Rect::new(x, rect.y, width, 1);
-        let label = format!("F{} {}", index + 7, bar.label(kind));
-        buffer.set_stringn(x, rect.y, label, usize::from(width), style);
-        buttons.push((button, kind));
-        x += width;
+    for (index, (kind, label)) in labels.iter().enumerate() {
+        let full_width = Line::raw(label.as_str())
+            .width()
+            .min(usize::from(body.width)) as u16;
+        if x > body.x && full_width > body.right().saturating_sub(x) && y < last_row {
+            x = body.x;
+            y += 1;
+        }
+        let remaining = body.right().saturating_sub(x);
+        let width = if y == last_row {
+            full_width.min(remaining / (labels.len() - index) as u16)
+        } else {
+            full_width
+        };
+        if width > 0 {
+            let enabled = bar.can_open(*kind);
+            buffer.set_stringn(
+                x,
+                y,
+                label,
+                usize::from(width),
+                if enabled { style } else { muted },
+            );
+            if enabled {
+                buttons.push((Rect::new(x, y, width, 1), *kind));
+            }
+            x = x.saturating_add(width).saturating_add(1);
+        }
     }
+    let rows = y - body.y + 1;
+    body.y += rows;
+    body.height -= rows;
     buttons
 }
 
@@ -95,15 +127,22 @@ impl ClientShellState {
         let pane_id = target.pane_id.clone();
         let binding = Some(target.binding.clone());
         let (method, open, approval) = match action {
-            ChatControlAction::Open(kind) if active.is_none() && chat.question.is_none() => (
-                Method::AgentControlOptions(AgentControlOptionsParams {
-                    target: pane_id,
-                    binding,
-                    kind,
-                }),
-                Some(kind),
-                None,
-            ),
+            ChatControlAction::Open(kind)
+                if active.is_none()
+                    && chat.question.is_none()
+                    && (kind != AgentControlKind::Effort
+                        || crate::client::chat_controls::effort_editable(chat)) =>
+            {
+                (
+                    Method::AgentControlOptions(AgentControlOptionsParams {
+                        target: pane_id,
+                        binding,
+                        kind,
+                    }),
+                    Some(kind),
+                    None,
+                )
+            }
             ChatControlAction::Choose { id, index } => {
                 let Some((kind, menu)) = active else { return };
                 if id != crate::client::chat_controls::menu_question_id(kind, &menu.token) {

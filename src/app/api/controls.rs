@@ -1,4 +1,5 @@
 //! Drive one native dialog per terminal. Every write is tied to the current live frame.
+mod effort;
 use super::responses::{encode_error, encode_error_body, encode_success};
 use crate::api::schema::*;
 use crate::app::App;
@@ -35,6 +36,7 @@ struct Job {
     previous: Option<u64>,
     verifying: bool,
     at_top: bool,
+    effort: Option<effort::Control>,
 }
 
 enum Phase {
@@ -81,8 +83,41 @@ fn provider_for(kind: Agent) -> Option<Provider> {
 fn phase_command(kind: Kind) -> &'static str {
     match kind {
         Kind::Model => "/model",
+        Kind::Effort => "/effort",
         Kind::Permission => "/permissions",
     }
+}
+
+fn prompt_text(row: &str, provider: Provider) -> Option<&str> {
+    match provider {
+        Provider::Codex => row.strip_prefix(['›', '»']),
+        Provider::Claude => row.strip_prefix('❯'),
+        Provider::Antigravity => row.strip_prefix('>'),
+    }
+    .map(str::trim)
+}
+
+fn exact_draft(frame: &NativeFrame, provider: Provider, cmd: &str) -> bool {
+    frame
+        .rows
+        .iter()
+        .rev()
+        .take(16)
+        .any(|s| prompt_text(s, provider) == Some(cmd))
+}
+
+fn completion(frame: &NativeFrame, provider: Provider, cmd: &str) -> bool {
+    exact_draft(frame, provider, cmd)
+        && frame
+            .rows
+            .iter()
+            .rev()
+            .take(16)
+            .filter_map(|s| prompt_text(s, provider))
+            .any(|s| {
+                s.strip_prefix(cmd)
+                    .is_some_and(|t| t.starts_with(char::is_whitespace) && !t.trim().is_empty())
+            })
 }
 
 fn mode_help(provider: Provider) -> tokio::sync::oneshot::Receiver<String> {
@@ -163,15 +198,42 @@ fn mode_menu(provider: Provider, current: &str, help: &str) -> Option<Menu> {
 fn current(state: &State, kind: Kind) -> Option<&str> {
     match kind {
         Kind::Model => state.model.as_deref(),
+        Kind::Effort => state.effort.as_deref(),
         Kind::Permission => state.permission.as_deref(),
     }
 }
 fn set_current(state: &mut State, kind: Kind, value: String) {
     match kind {
         Kind::Model => state.model = Some(value),
+        Kind::Effort => state.effort = Some(value),
         Kind::Permission => state.permission = Some(value),
     }
 }
+fn remember_state(memory: &mut crate::pane::native_control::Memory, state: &mut State) {
+    if state
+        .model
+        .as_ref()
+        .zip(memory.observed.get(&Kind::Model))
+        .is_some_and(|(new, previous)| !new.eq_ignore_ascii_case(previous))
+    {
+        memory.observed.remove(&Kind::Effort);
+        memory.effort_read_only_model = None;
+    }
+    for kind in [Kind::Model, Kind::Permission, Kind::Effort] {
+        if let Some(value) = current(state, kind) {
+            memory.observed.insert(kind, value.into());
+        } else if let Some(value) = memory.observed.get(&kind) {
+            set_current(state, kind, value.clone());
+        }
+    }
+    if state.effort_read_only_reason.is_none()
+        && state.model.is_some()
+        && memory.effort_read_only_model == state.model
+    {
+        state.effort_read_only_reason = Some(effort::NO_SESSION_KEY.into());
+    }
+}
+
 fn sign(menu: &mut Menu, identity: &str, kind: Kind) {
     menu.token = token((
         identity,
@@ -191,6 +253,7 @@ impl App {
         &self,
         runtime: &TerminalRuntime,
         provider: Provider,
+        busy: bool,
     ) -> State {
         let empty = NativeFrame {
             revision: 0,
@@ -205,14 +268,30 @@ impl App {
             .native_binding()
             .unwrap_or_else(|| identity(runtime, provider).unwrap_or_default());
         let mut state = frame.state(provider, &identity);
+        if state.effort_read_only_reason.is_none() {
+            state.effort_read_only_reason = if state.approval.is_some() {
+                Some("请先处理当前原生审批".into())
+            } else if busy {
+                Some("请等待当前操作结束".into())
+            } else if !runtime.chat_composer_empty(provider) {
+                Some("请先完成原生输入框中的草稿或关闭原生菜单".into())
+            } else {
+                None
+            };
+        }
         if identity.is_empty() {
+            state.effort_read_only_reason = Some("尚未确认当前会话".into());
             state.approval = None;
             return state;
         }
         let mut memory = runtime.native_memory(&identity);
         if provider == Provider::Codex {
-            let (model, permission) = runtime.codex_recorded_settings();
-            for (kind, value) in [(Kind::Model, model), (Kind::Permission, permission)] {
+            let (model, permission, effort) = runtime.codex_recorded_settings();
+            for (kind, value) in [
+                (Kind::Model, model),
+                (Kind::Permission, permission),
+                (Kind::Effort, effort),
+            ] {
                 if let Some(value) = value {
                     if memory.recorded.get(&kind) != Some(&value) {
                         memory.recorded.insert(kind, value.clone());
@@ -223,13 +302,7 @@ impl App {
                 }
             }
         }
-        for kind in [Kind::Model, Kind::Permission] {
-            if let Some(value) = current(&state, kind) {
-                memory.observed.insert(kind, value.into());
-            } else if let Some(value) = memory.observed.get(&kind) {
-                set_current(&mut state, kind, value.clone());
-            }
-        }
+        remember_state(&mut memory, &mut state);
         state
     }
 
@@ -296,8 +369,22 @@ impl App {
         else {
             return fail("agent_not_ready", "当前前台进程不支持原生控制");
         };
+        let busy = self
+            .state
+            .terminals
+            .get(target.terminal_id.as_str())
+            .is_some_and(|t| {
+                matches!(
+                    t.state,
+                    crate::detect::AgentState::Working | crate::detect::AgentState::Blocked
+                )
+            });
         if status {
-            let control = self.chat_control_state(runtime, provider);
+            let busy = busy
+                || runtime
+                    .agent_inspection()
+                    .is_some_and(|i| i.busy || i.question.is_some());
+            let control = self.chat_control_state(runtime, provider, busy);
             let _ = reply.send(encode_success(
                 req.id,
                 ResponseResult::AgentControl { control },
@@ -314,6 +401,9 @@ impl App {
         let Some(frame) = runtime.native_frame() else {
             return fail("agent_not_ready", "终端正在刷新");
         };
+        if kind == Kind::Effort && provider == Provider::Antigravity {
+            return fail("effort_read_only", "此 Agent 在运行中切换会修改默认设置");
+        }
         if !approval && frame.approval(provider, &identity).is_some() {
             return fail("agent_blocked", "请先处理当前原生审批");
         }
@@ -336,7 +426,8 @@ impl App {
             }
         }
         if !approval
-            && (!runtime.chat_composer_empty(provider)
+            && ((kind == Kind::Effort && busy)
+                || !runtime.chat_composer_empty(provider)
                 || runtime
                     .agent_inspection()
                     .is_some_and(|i| i.busy || i.question.is_some())
@@ -377,6 +468,7 @@ impl App {
                 previous: None,
                 verifying: false,
                 at_top: false,
+                effort: (kind == Kind::Effort).then(effort::Control::default),
             },
         );
         self.poll_native_control(&key);
@@ -402,7 +494,11 @@ impl App {
             {
                 return Err("当前会话已切换");
             }
-            let expired = Instant::now() > job.deadline;
+            let now = Instant::now();
+            let expired = now > job.deadline;
+            if job.effort.is_some() && now > job.deadline + Duration::from_secs(2) {
+                return Err("原生界面未确认操作，请查看终端");
+            }
             let Some(frame) = runtime.native_frame() else {
                 return if expired {
                     Err("终端没有可读取的稳定画面")
@@ -413,23 +509,73 @@ impl App {
             if frame.input != job.input {
                 return Err("终端收到了其他输入，操作已取消");
             }
-            if expired {
+            if expired && job.effort.is_none() {
                 job.dismiss_owned_menu(runtime, &frame);
                 return Err("原生界面未确认操作，请查看终端");
             }
-            if job.previous == Some(frame.revision) {
-                return Ok(Step::Wait);
-            }
-            let mut result = job.advance(runtime, &frame)?;
+            let unchanged = job.previous == Some(frame.revision);
+            let mut result = if let Some(mut effort) = job.effort.take() {
+                let before_write = effort.clone();
+                let advance = if expired || effort.cleanup_since.is_some() {
+                    Err("原生界面未确认操作，请查看终端")
+                } else if unchanged {
+                    Ok((Step::Wait, None))
+                } else {
+                    effort.advance(
+                        &job,
+                        runtime,
+                        &frame,
+                        frame.state(job.provider, &job.identity),
+                    )
+                };
+                let (step, keys) = match advance {
+                    Ok(action) => action,
+                    Err(error) => {
+                        if unchanged
+                            && effort
+                                .cleanup_since
+                                .is_some_and(|time| time.elapsed() < Duration::from_secs(2))
+                        {
+                            (Step::Wait, None)
+                        } else {
+                            let keys = effort.cleanup(runtime, &frame, job.provider, error);
+                            if matches!(keys, Err(effort::NO_SESSION_KEY)) {
+                                let mut memory = runtime.native_memory(&job.identity);
+                                memory.effort_read_only_model = frame
+                                    .state(job.provider, &job.identity)
+                                    .model
+                                    .or_else(|| memory.observed.get(&Kind::Model).cloned());
+                            }
+                            (Step::Wait, keys?)
+                        }
+                    }
+                };
+                job.effort = Some(effort);
+                if let Some(keys) = keys {
+                    match job.write(runtime, &frame, keys) {
+                        Err("原生界面已变化，请重试") => {
+                            // No bytes reached the PTY. Re-read the screen at the same step.
+                            // A changed external input generation cancels on the next poll.
+                            job.effort = Some(before_write);
+                            Step::Wait
+                        }
+                        result => result?,
+                    }
+                } else {
+                    step
+                }
+            } else {
+                if unchanged {
+                    return Ok(Step::Wait);
+                }
+                job.advance(runtime, &frame)?
+            };
             if let Step::Done(control) = &mut result {
                 let mut memory = runtime.native_memory(&job.identity);
-                for kind in [Kind::Model, Kind::Permission] {
-                    if let Some(value) = current(control, kind) {
-                        memory.observed.insert(kind, value.into());
-                    } else if let Some(value) = memory.observed.get(&kind) {
-                        set_current(control, kind, value.clone());
-                    }
+                if job.kind == Kind::Effort {
+                    memory.effort_read_only_model = None;
                 }
+                remember_state(&mut memory, control);
                 if let Some(m) = &control.menu {
                     memory.offered.insert(job.kind, m.clone());
                 }
@@ -455,9 +601,15 @@ impl App {
                 ));
             }
             Err(error) => {
-                let _ = job
-                    .reply
-                    .send(encode_error(job.id, "native_control_failed", error));
+                let _ = job.reply.send(encode_error(
+                    job.id,
+                    match error {
+                        effort::UNSUPPORTED | effort::NO_SESSION_KEY => "effort_read_only",
+                        effort::STALE => "stale_request",
+                        _ => "native_control_failed",
+                    },
+                    error,
+                ));
             }
         }
     }
@@ -481,19 +633,8 @@ impl Job {
         {
             let _ = runtime.native_write(frame, vec![27]);
         } else if matches!(self.phase, Phase::Slash) {
-            let prompt = match self.provider {
-                Provider::Codex => '›',
-                Provider::Claude => '❯',
-                Provider::Antigravity => '>',
-            };
             let cmd = phase_command(self.kind);
-            if frame
-                .rows
-                .iter()
-                .rev()
-                .take(10)
-                .any(|s| s.strip_prefix(prompt).is_some_and(|t| t.trim() == cmd))
-            {
+            if exact_draft(frame, self.provider, cmd) {
                 let _ = runtime.native_write(frame, vec![0x15]); // Ctrl+U clears only our exact draft.
             }
         }
@@ -516,23 +657,7 @@ impl Job {
             Phase::Slash => {
                 let cmd = phase_command(self.kind);
                 // Confirm only an exact native completion; unknown slash commands can submit a prompt.
-                let marker = match self.provider {
-                    Provider::Codex => '›',
-                    Provider::Claude => '❯',
-                    Provider::Antigravity => '>',
-                };
-                let mut composer = false;
-                let mut completion = false;
-                for line in frame.rows.iter().rev().take(16) {
-                    let Some(text) = line.strip_prefix(marker).map(str::trim) else {
-                        continue;
-                    };
-                    composer |= text == cmd;
-                    completion |= text.strip_prefix(cmd).is_some_and(|rest| {
-                        rest.starts_with(char::is_whitespace) && !rest.trim().is_empty()
-                    });
-                }
-                if !composer || !completion {
+                if !completion(frame, self.provider, cmd) {
                     return Ok(Step::Wait);
                 }
                 self.phase = Phase::Picker;

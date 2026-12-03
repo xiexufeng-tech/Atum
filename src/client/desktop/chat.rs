@@ -499,21 +499,24 @@ impl Chat {
             window.remove_window();
             return;
         }
-        if key.modifiers == gpui::Modifiers::default()
-            && matches!(key.key.as_str(), "f7" | "f8")
-            && self.controls.is_some()
-        {
-            if !event.is_held && self.question.is_none() && self.active_draft().marked.is_none() {
-                let kind = if key.key == "f7" {
-                    AgentControlKind::Model
-                } else {
-                    AgentControlKind::Permission
-                };
-                self.control_action(ChatControlAction::Open(kind), cx);
+        if key.modifiers == gpui::Modifiers::default() {
+            let kind = self
+                .controls
+                .as_ref()
+                .and_then(|bar| match key.key.as_str() {
+                    "f7" => Some(AgentControlKind::Model),
+                    "f8" => Some(AgentControlKind::Permission),
+                    "f9" if bar.effort_supported => Some(AgentControlKind::Effort),
+                    _ => None,
+                });
+            if let Some(kind) = kind {
+                if !event.is_held && self.active_draft().marked.is_none() {
+                    self.control_action(ChatControlAction::Open(kind), cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
             }
-            window.prevent_default();
-            cx.stop_propagation();
-            return;
         }
         if !self.editor_enabled() {
             self.question_key(event, window, cx);

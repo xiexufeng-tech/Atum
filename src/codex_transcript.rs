@@ -506,18 +506,21 @@ impl Monitor {
         true
     }
 
-    pub(crate) fn codex_recorded_settings(&self) -> (Option<String>, Option<String>) {
+    pub(crate) fn codex_recorded_settings(
+        &self,
+    ) -> (Option<String>, Option<String>, Option<String>) {
         let state = self.0.lock().unwrap();
         let Some(live) = state
             .live
             .as_ref()
             .filter(|live| live.ready && live.chat.provider == ChatProvider::Codex)
         else {
-            return (None, None);
+            return (None, None, None);
         };
         (
             live.codex_settings.model.clone(),
             live.codex_settings.permission.clone(),
+            live.codex_settings.effort.clone(),
         )
     }
 

@@ -1,10 +1,12 @@
 //! Read the active native dialog. Only the current application screen is actionable.
+mod effort;
 use super::{codex_question::Row, PaneRuntime};
 use crate::api::schema::{
     AgentControlKind as Kind, AgentControlMenu as Menu, AgentControlOption as Choice,
     AgentControlState as State,
 };
 use crate::codex_transcript::ChatProvider as Provider;
+use effort::effort_value;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub(crate) fn token(value: impl Hash) -> String {
@@ -26,6 +28,7 @@ pub(crate) struct Memory {
     pub identity: String,
     pub observed: std::collections::HashMap<Kind, String>,
     pub recorded: std::collections::HashMap<Kind, String>,
+    pub effort_read_only_model: Option<String>,
     pub offered: std::collections::HashMap<Kind, Menu>,
     frame: Option<NativeFrame>,
 }
@@ -320,16 +323,16 @@ impl NativeFrame {
     pub fn state(&self, provider: Provider, identity: &str) -> State {
         let mut model = None;
         let mut permission = None;
+        let mut effort = None;
         let bottom: Vec<_> = self.rows.iter().rev().take(3).collect();
         match provider {
             Provider::Antigravity => {
                 if let Some(last) = self.rows.last() {
                     let segment = last.rsplit("  ").next().unwrap_or(last).trim();
-                    if let Some((m, effort)) = segment.rsplit_once(" · ") {
-                        if !m.is_empty()
-                            && ["low", "medium", "high", "xhigh", "max"].contains(&effort)
-                        {
-                            model = Some(m.rsplit(" · ").next().unwrap_or(m).to_owned())
+                    if let Some((m, value)) = segment.rsplit_once(" · ") {
+                        if !m.is_empty() && effort_value(value).is_some() {
+                            effort = effort_value(value).map(str::to_owned);
+                            model = Some(m.rsplit(" · ").next().unwrap_or(m).to_owned());
                         }
                     }
                 }
@@ -348,6 +351,7 @@ impl NativeFrame {
                 }
             }
             Provider::Claude => {
+                effort = self.claude_current_effort().map(str::to_owned);
                 for row in &bottom {
                     let lower = row.to_lowercase();
                     for (marker, value) in [
@@ -387,22 +391,21 @@ impl NativeFrame {
                     });
             }
             Provider::Codex => {
-                if let Some(prompt) = self
-                    .rows
-                    .iter()
-                    .rposition(|s| s.starts_with("› ") || s == "›")
-                {
+                if let Some(prompt) = self.rows.iter().rposition(|s| {
+                    s.starts_with("› ") || s.starts_with("» ") || s == "›" || s == "»"
+                }) {
                     model = self.rows[prompt + 1..].iter().take(2).find_map(|line| {
                         let (left, directory) = line.split_once(" · ")?;
                         if directory.is_empty() || left.starts_with(['←', '›']) {
                             return None;
                         }
-                        let (name, effort) = left.rsplit_once(' ')?;
-                        [
-                            "default", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-                        ]
-                        .contains(&effort)
-                        .then(|| name.to_owned())
+                        let left = left
+                            .strip_suffix(" fast")
+                            .or_else(|| left.strip_suffix(" ultrafast"))
+                            .unwrap_or(left);
+                        let (name, value) = left.rsplit_once(' ')?;
+                        effort = Some(effort_value(value)?.into());
+                        Some(name.to_owned())
                     });
                 }
             }
@@ -416,6 +419,10 @@ impl NativeFrame {
             .into(),
             model,
             permission,
+            effort,
+            effort_supported: true,
+            effort_read_only_reason: (provider == Provider::Antigravity)
+                .then(|| "此 Agent 在运行中切换会修改默认设置".into()),
             menu: None,
             approval: self.approval(provider, identity).map(|p| p.menu),
         }
@@ -652,6 +659,72 @@ mod tests {
     }
 
     #[test]
+    fn codex_effort_uses_the_current_model_and_reads_advanced_levels() {
+        let main = frame("Select Reasoning Level for GPT-6.2-Astra\n1. Low (default)  Fast\n2. Medium  Balanced\n3. High  Thorough\n4. Extra high  Deep\n› 5. More reasoning… (current)  Max and Ultra consume usage limits faster\nenter select · esc back");
+        let page = main.effort_page(Provider::Codex, "GPT-6.2-Astra").unwrap();
+        assert_eq!(page.more, Some(page.focus));
+        assert_eq!(page.menu.options[3].value, "xhigh");
+        assert!(main.effort_page(Provider::Codex, "GPT-6.2-Sol").is_none());
+        let advanced = frame("Advanced Reasoning\n⚠ Consumes usage limits faster\n1. Max  For difficult problems\n› 2. Ultra (current)  For demanding work\nenter default · s session · esc back");
+        let page = advanced
+            .effort_page(Provider::Codex, "GPT-6.2-Astra")
+            .unwrap();
+        assert!(page.advanced && page.session_only && page.menu.options[1].selected);
+        let idle = frame("» Ask Codex to do anything\ngpt-6.2-astra ultra fast · /tmp");
+        let state = idle.state(Provider::Codex, "a");
+        assert_eq!(state.model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(state.effort.as_deref(), Some("ultra"));
+    }
+
+    #[test]
+    fn claude_passive_effort_uses_the_native_badge_or_latest_command_result() {
+        let start = frame("◐ medium · /effort\n─────\n❯\n─────");
+        assert_eq!(
+            start.state(Provider::Claude, "a").effort.as_deref(),
+            Some("medium")
+        );
+        let updated=frame("❯ /effort\n⎿  Set effort level to High (this session only): Longer thinking\n─────\n❯\n─────");
+        assert_eq!(updated.claude_current_effort(), Some("high"));
+    }
+
+    #[test]
+    fn claude_cache_confirmation_requires_the_requested_level_and_cost_notice() {
+        let screen = "Change effort level?\nYour next response will be slower and use more tokens\nThis conversation is cached for the current effort level. Switching to\nHigh means the full history gets re-read.\n❯ 1. Yes, switch to High\n2. No, go back\nEnter to confirm · Esc to cancel";
+        assert!(frame(screen).claude_cache_confirmation("high"));
+        assert!(!frame(screen).claude_cache_confirmation("low"));
+        assert!(!frame(&screen.replace(
+            "Your next response will be slower and use more tokens",
+            "A PreModelSwitch hook asked you to confirm"
+        ))
+        .claude_cache_confirmation("high"));
+    }
+
+    #[test]
+    fn claude_effort_slider_reads_only_visible_levels_and_the_session_key() {
+        let text = "Effort\n   Faster                 Smarter\n   ──────────▲─────────────      Ultracode  off\n   low     medium     high       tab toggle\nHigher effort levels are capped by your settings or organization.\n←/→ to adjust · Enter to confirm · s for this session only · Esc to cancel";
+        let page = frame(text).effort_page(Provider::Claude, "Opus").unwrap();
+        assert_eq!(
+            page.menu
+                .options
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect::<Vec<_>>(),
+            ["low", "medium", "high"]
+        );
+        assert_eq!(page.focus, 1);
+        assert!(page.menu.options[1].selected && page.session_only);
+        assert!(
+            !frame(&text.replace("s for this session only · ", ""))
+                .effort_page(Provider::Claude, "Opus")
+                .unwrap()
+                .session_only
+        );
+        assert!(frame(&text.replace('▲', "─"))
+            .effort_page(Provider::Claude, "Opus")
+            .is_none());
+    }
+
+    #[test]
     fn native_approvals_keep_target_and_each_persistent_scope() {
         let cases=[
             (Provider::Codex,"Would you like to run the following command?\n$ pwd\n› 1. Yes, proceed (y)\n2. Yes, and don't ask again for commands that start with pwd (p)\n3. No, and tell Codex what to do differently (esc)\nPress enter to confirm or esc to cancel","pwd",3),
@@ -713,6 +786,8 @@ mod tests {
             .state(Provider::Antigravity, "a");
             assert_eq!(state.model.as_deref(), Some("Gemini 3.1 Pro"));
             assert_eq!(state.permission.as_deref(), Some(mode));
+            assert_eq!(state.effort.as_deref(), Some("low"));
+            assert!(state.effort_read_only_reason.is_some());
         }
     }
 }

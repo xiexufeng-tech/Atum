@@ -2,7 +2,11 @@ use super::*;
 
 impl Chat {
     pub(super) fn control_action(&mut self, action: ChatControlAction, cx: &mut Context<Self>) {
-        if self.controls.as_ref().is_none_or(|bar| bar.busy) || self.target.binding.is_empty() {
+        let Some(bar) = &self.controls else { return };
+        if bar.busy
+            || self.target.binding.is_empty()
+            || matches!(action, ChatControlAction::Open(kind) if !bar.can_open(kind) || self.question.is_some())
+        {
             return;
         }
         if self
@@ -24,15 +28,21 @@ impl Chat {
         let mut row = div()
             .flex()
             .flex_none()
+            .flex_wrap()
             .items_center()
             .gap(px(5.))
             .px(px(9.))
             .py(px(4.));
         for (id, kind) in [
             ("model-menu", AgentControlKind::Model),
+            ("effort-menu", AgentControlKind::Effort),
             ("permission-menu", AgentControlKind::Permission),
         ] {
-            let enabled = !bar.busy && self.question.is_none() && !self.target.binding.is_empty();
+            if kind == AgentControlKind::Effort && !bar.effort_supported {
+                continue;
+            }
+            let enabled =
+                bar.can_open(kind) && self.question.is_none() && !self.target.binding.is_empty();
             row = row.child(
                 div()
                     .id(id)
@@ -65,6 +75,18 @@ impl Chat {
                     .child("读取中…"),
             );
         }
-        row
+        div().flex_none().flex().flex_col().child(row).when_some(
+            bar.effort_read_only_reason.as_ref(),
+            |panel, reason| {
+                panel.child(
+                    div()
+                        .px(px(9.))
+                        .pb(px(4.))
+                        .text_size(px(12.))
+                        .text_color(rgb(0xb6b6b6))
+                        .child(format!("思考程度只读 · {reason}")),
+                )
+            },
+        )
     }
 }

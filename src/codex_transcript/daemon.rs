@@ -40,7 +40,8 @@ pub(super) struct ClientLog {
     recorded: super::settings::Settings,
     model_observed: bool,
     permission_observed: bool,
-    startup_model: Option<String>,
+    startup: super::settings::Settings,
+    effort_observed: bool,
     reader: Option<BufReader<File>>,
     home: Option<PathBuf>,
     message_id: Option<String>,
@@ -76,7 +77,12 @@ impl ClientLog {
         if self.model_observed {
             settings.model.clone_from(&self.recorded.model);
         } else if settings.model.is_none() {
-            settings.model.clone_from(&self.startup_model);
+            settings.model.clone_from(&self.startup.model);
+        }
+        if self.effort_observed {
+            settings.effort.clone_from(&self.recorded.effort);
+        } else if settings.effort.is_none() {
+            settings.effort.clone_from(&self.startup.effort);
         }
         if self.permission_observed {
             settings.permission.clone_from(&self.recorded.permission);
@@ -154,11 +160,12 @@ impl ClientLog {
                     if row["kind"] == "session_start" {
                         self.model_observed = false;
                         self.permission_observed = false;
-                        self.startup_model = self
+                        self.effort_observed = false;
+                        self.startup = self
                             .resumed
                             .is_none()
-                            .then(|| super::settings::Settings::startup(&row).model)
-                            .flatten();
+                            .then(|| super::settings::Settings::startup(&row))
+                            .unwrap_or_default();
                         self.recorded = Default::default();
                         // More than one TUI opened the inherited filename before
                         // it could be claimed. Never bind from mixed writers.
@@ -180,6 +187,8 @@ impl ClientLog {
                         self.model_observed |= !patch["model"].is_null();
                         self.permission_observed |= super::settings::has_permission_fields(patch);
                         self.recorded.apply_override(patch);
+                        self.effort_observed |=
+                            self.recorded.effort.is_some() || !patch["model"].is_null();
                     } else if let Some(id) = row
                         .pointer("/payload/UserTurn/client_user_message_id")
                         .and_then(Value::as_str)
@@ -188,13 +197,15 @@ impl ClientLog {
                             self.recorded =
                                 super::settings::Settings::turn(&row["payload"]["UserTurn"]);
                             self.model_observed = self.recorded.model.is_some();
+                            self.effort_observed = self.recorded.effort.is_some();
                             self.permission_observed = self.recorded.permission.is_some();
                         }
                         self.message_id = Some(id.to_owned());
                         self.bound = None;
                     } else if switches_thread(&row) {
                         self.recorded = Default::default();
-                        self.startup_model = None;
+                        self.startup = Default::default();
+                        self.effort_observed = false;
                         self.model_observed = false;
                         self.permission_observed = false;
                         if row["kind"] == "new_session" {
@@ -414,15 +425,22 @@ mod tests {
         assert_eq!(start.model.as_deref(), Some("cli-model"));
         assert_eq!(start.permission, None);
         let busy = record(
-            json!({"dir":"from_tui", "kind":"op", "payload":{"UserTurn":{"model":"turn-model", "client_user_message_id":"turn1", "active_permission_profile":{"id":":workspace"}, "approval_policy":"on-request", "approvals_reviewer":"user"}}}),
+            json!({"dir":"from_tui", "kind":"op", "payload":{"UserTurn":{"model":"turn-model", "effort":"xhigh", "client_user_message_id":"turn1", "active_permission_profile":{"id":":workspace"}, "approval_policy":"on-request", "approvals_reviewer":"user"}}}),
         );
         assert_eq!(busy.model.as_deref(), Some("turn-model"));
+        assert_eq!(busy.effort.as_deref(), Some("xhigh"));
         assert_eq!(busy.permission.as_deref(), Some("Ask for approval"));
         let revised = record(
             json!({"dir":"from_tui", "kind":"op", "payload":{"OverrideTurnContext":{"model":"new-model"}}}),
         );
         assert_eq!(revised.model.as_deref(), Some("new-model"));
         assert_eq!(revised.permission, busy.permission);
+        assert_eq!(revised.effort, None);
+        let effort_only = record(
+            json!({"dir":"from_tui", "kind":"op", "payload":{"OverrideTurnContext":{"effort":"medium"}}}),
+        );
+        assert_eq!(effort_only.effort.as_deref(), Some("medium"));
+        assert_eq!(effort_only.model, revised.model);
         assert_eq!(
             record(json!({"dir":"to_tui","kind":"new_session"})),
             Default::default()

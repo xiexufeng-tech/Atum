@@ -111,7 +111,13 @@ impl ChatState {
                 if draft.controls.accepted_approval.as_ref() != approval.map(|menu| &menu.token) {
                     draft.controls.accepted_approval = None;
                 }
-                if approval.is_some() || chat.question.is_some() {
+                if approval.is_some()
+                    || chat.question.is_some()
+                    || draft.controls.menu.as_ref().is_some_and(|(kind, _)| {
+                        *kind == AgentControlKind::Effort
+                            && !crate::client::chat_controls::effort_editable(chat)
+                    })
+                {
                     draft.controls.menu = None;
                 }
             }
@@ -257,15 +263,28 @@ pub(super) fn render(
         let mut body = Rect::new(x, rect.y + 1, width, rect.height.saturating_sub(2));
         let bar = draft.controls.bar(chat);
         let controls = if let Some(bar) = bar.as_ref().filter(|_| body.height >= 2) {
-            let buttons = controls::toolbar(bar, body, &mut buffer, style.bg(palette.surface0));
-            body.y += 1;
-            body.height -= 1;
-            buttons
+            controls::toolbar(
+                bar,
+                &mut body,
+                &mut buffer,
+                style.bg(palette.surface0),
+                style.fg(palette.subtext0),
+            )
         } else {
             Vec::new()
         };
-        if let Some(error) = draft.controls.error.as_deref().filter(|_| body.height >= 2) {
-            let message = Paragraph::new(error)
+        let read_only = bar
+            .as_ref()
+            .and_then(|bar| bar.effort_read_only_reason.as_ref())
+            .map(|reason| format!("思考程度只读 · {reason}"));
+        for text in [draft.controls.error.as_deref(), read_only.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if body.height < 2 {
+                break;
+            }
+            let message = Paragraph::new(text)
                 .wrap(Wrap { trim: false })
                 .style(style.fg(palette.subtext0));
             let rows = message.line_count(width).min(usize::from(body.height / 2)) as u16;
@@ -647,6 +666,7 @@ impl ClientShellState {
         let kind = match key.code {
             KeyCode::F(7) => Some(AgentControlKind::Model),
             KeyCode::F(8) => Some(AgentControlKind::Permission),
+            KeyCode::F(9) => Some(AgentControlKind::Effort),
             _ => None,
         };
         if let Some(kind) = kind.filter(|_| key.modifiers.is_empty()) {

@@ -210,6 +210,19 @@ fn generated_protocol_schema_artifact_is_current() {
 }
 
 #[test]
+fn control_snapshot_from_older_server_has_no_effort_control() {
+    let state: AgentControlState = serde_json::from_value(serde_json::json!({
+        "provider": "codex", "model": "fixture", "permission": "Read Only",
+        "menu": null, "approval": null
+    }))
+    .unwrap();
+    assert!(!state.effort_supported);
+    assert_eq!(state.effort, None);
+    assert_eq!(state.effort_read_only_reason, None);
+    assert_eq!(state.model.as_deref(), Some("fixture"));
+}
+
+#[test]
 fn request_round_trips_for_server_stop() {
     let request = Request {
         id: "req_stop".into(),

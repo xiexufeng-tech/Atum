@@ -5,6 +5,7 @@ use serde_json::Value;
 pub(super) struct Settings {
     pub model: Option<String>,
     pub permission: Option<String>,
+    pub effort: Option<String>,
 }
 
 fn label(value: &Value) -> Option<String> {
@@ -13,11 +14,16 @@ fn label(value: &Value) -> Option<String> {
         .then(|| text.to_owned())
 }
 
+fn effort(payload: &Value) -> Option<String> {
+    label(&payload["effort"]).or_else(|| label(&payload["reasoning_effort"]))
+}
+
 impl Settings {
     pub(super) fn startup(row: &Value) -> Self {
         Self {
             model: label(&row["model"]),
             permission: None,
+            effort: effort(row),
         }
     }
 
@@ -25,12 +31,18 @@ impl Settings {
         Self {
             model: label(&payload["model"]),
             permission: permission(payload),
+            effort: effort(payload),
         }
     }
 
     pub(super) fn apply_override(&mut self, payload: &Value) {
         if !payload["model"].is_null() {
             self.model = label(&payload["model"]);
+        }
+        if let Some(value) = effort(payload) {
+            self.effort = Some(value);
+        } else if !payload["model"].is_null() {
+            self.effort = None;
         }
         if has_permission_fields(payload) {
             self.permission = permission(payload);

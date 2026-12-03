@@ -3959,7 +3959,9 @@ impl PaneRuntime {
         self.codex_chat.inspection(self.child_pid()?)
     }
 
-    pub(crate) fn codex_recorded_settings(&self) -> (Option<String>, Option<String>) {
+    pub(crate) fn codex_recorded_settings(
+        &self,
+    ) -> (Option<String>, Option<String>, Option<String>) {
         self.codex_chat.codex_recorded_settings()
     }
 

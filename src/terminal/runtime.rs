@@ -679,7 +679,9 @@ impl TerminalRuntime {
         self.0.agent_inspection()
     }
 
-    pub(crate) fn codex_recorded_settings(&self) -> (Option<String>, Option<String>) {
+    pub(crate) fn codex_recorded_settings(
+        &self,
+    ) -> (Option<String>, Option<String>, Option<String>) {
         self.0.codex_recorded_settings()
     }
 

@@ -1257,7 +1257,8 @@
         "AgentControlKind": {
           "enum": [
             "model",
-            "permission"
+            "permission",
+            "effort"
           ],
           "type": "string"
         },
@@ -6863,6 +6864,22 @@
                   "type": "null"
                 }
               ]
+            },
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "effort_read_only_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "effort_supported": {
+              "default": false,
+              "type": "boolean"
             },
             "menu": {
               "anyOf": [

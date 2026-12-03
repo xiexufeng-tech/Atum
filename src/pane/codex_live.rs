@@ -48,7 +48,7 @@ impl Row {
     }
 
     fn composer(&self) -> bool {
-        self.text.starts_with('›')
+        self.text.starts_with(['›', '»'])
             && self.first.bold
             && !self.first.faint
             && self.first.bg_color.is_none()

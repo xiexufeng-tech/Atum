@@ -4,6 +4,7 @@ use crate::codex_transcript::{ChatOption, ChatQuestion, CodexChat};
 pub(super) fn menu_question_id(kind: Option<AgentControlKind>, token: &str) -> String {
     let group = match kind {
         Some(AgentControlKind::Model) => "model",
+        Some(AgentControlKind::Effort) => "effort",
         Some(AgentControlKind::Permission) => "permission",
         None => "approval",
     };
@@ -39,6 +40,9 @@ pub(crate) enum ChatControlAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ControlBar {
     pub model: Option<String>,
+    pub effort_supported: bool,
+    pub effort: Option<String>,
+    pub effort_read_only_reason: Option<String>,
     pub permission: Option<String>,
     pub busy: bool,
     pub prompt: bool,
@@ -49,13 +53,41 @@ pub(crate) struct ControlBar {
 impl ControlBar {
     pub fn label(&self, kind: AgentControlKind) -> String {
         let (name, value) = match kind {
-            AgentControlKind::Model => ("模型", &self.model),
-            AgentControlKind::Permission => ("权限", &self.permission),
+            AgentControlKind::Model => ("模型", self.model.as_deref()),
+            AgentControlKind::Effort => {
+                ("思考程度", Some(self.effort.as_deref().unwrap_or("未确认")))
+            }
+            AgentControlKind::Permission => ("权限", self.permission.as_deref()),
         };
-        value
-            .as_ref()
-            .map_or_else(|| name.to_owned(), |value| format!("{name} {value}"))
+        value.map_or_else(|| name.to_owned(), |value| format!("{name} {value}"))
     }
+
+    pub fn can_open(&self, kind: AgentControlKind) -> bool {
+        !self.busy
+            && !self.prompt
+            && (kind != AgentControlKind::Effort
+                || self.effort_supported && self.effort_read_only_reason.is_none())
+    }
+}
+
+fn effort_read_only_reason(chat: &CodexChat) -> Option<&str> {
+    let state = chat.control.as_ref()?;
+    if !state.effort_supported {
+        return None;
+    }
+    state
+        .effort_read_only_reason
+        .as_deref()
+        .or_else(|| state.approval.as_ref().map(|_| "请先处理当前审批"))
+        .or_else(|| chat.question.as_ref().map(|_| "请先回答当前问题"))
+        .or_else(|| chat.thinking.then_some("请等待当前回复完成"))
+}
+
+pub(super) fn effort_editable(chat: &CodexChat) -> bool {
+    chat.control
+        .as_ref()
+        .is_some_and(|state| state.effort_supported)
+        && effort_read_only_reason(chat).is_none()
 }
 
 #[derive(Default)]
@@ -80,7 +112,10 @@ impl ChatControls {
         if chat.question.is_some() {
             return None;
         }
-        self.menu.as_ref().map(|(kind, menu)| (Some(*kind), menu))
+        self.menu
+            .as_ref()
+            .filter(|(kind, _)| *kind != AgentControlKind::Effort || effort_editable(chat))
+            .map(|(kind, menu)| (Some(*kind), menu))
     }
 
     pub fn bar(&self, chat: &CodexChat) -> Option<ControlBar> {
@@ -88,6 +123,9 @@ impl ChatControls {
         let active = self.active_menu(chat);
         Some(ControlBar {
             model: state.model.clone(),
+            effort_supported: state.effort_supported,
+            effort: state.effort.clone(),
+            effort_read_only_reason: effort_read_only_reason(chat).map(str::to_owned),
             permission: state.permission.clone(),
             busy: self.pending,
             error: self.error.clone(),
@@ -100,6 +138,7 @@ impl ChatControls {
         let (kind, menu) = self.active_menu(chat)?;
         let header = match kind {
             Some(AgentControlKind::Model) => "选择模型",
+            Some(AgentControlKind::Effort) => "选择思考程度",
             Some(AgentControlKind::Permission) => "选择权限模式",
             None => "等待审批",
         };

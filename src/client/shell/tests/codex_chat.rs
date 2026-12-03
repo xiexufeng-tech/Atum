@@ -714,6 +714,9 @@ fn control_state() -> crate::api::schema::AgentControlState {
         provider: "codex".into(),
         model: Some("model-a".into()),
         permission: Some("ask".into()),
+        effort_supported: true,
+        effort: Some("high".into()),
+        effort_read_only_reason: None,
         menu: None,
         approval: None,
     }
@@ -740,7 +743,7 @@ fn control_menu(token: &str) -> crate::api::schema::AgentControlMenu {
 }
 
 #[test]
-fn chat_controls_set_bound_model_and_permission_without_submitting_the_draft() {
+fn chat_controls_set_model_effort_and_permission_without_submitting_the_draft() {
     use crate::api::schema::{AgentControlKind, Method, ResponseResult};
     let mut state = state();
     let mut projection = projected();
@@ -751,6 +754,7 @@ fn chat_controls_set_bound_model_and_permission_without_submitting_the_draft() {
     state.handle_raw_events(vec![RawInputEvent::Paste("草稿".into())]);
     for (function, kind) in [
         (7, AgentControlKind::Model),
+        (9, AgentControlKind::Effort),
         (8, AgentControlKind::Permission),
     ] {
         let open = key(&mut state, KeyCode::F(function));
@@ -774,6 +778,11 @@ fn chat_controls_set_bound_model_and_permission_without_submitting_the_draft() {
         state.compose(106, 20).unwrap();
         let panel = state.desktop_chat_panels(106, 20).remove(0);
         let prompt = panel.question.unwrap();
+        if kind == AgentControlKind::Effort {
+            assert_eq!(prompt.header, "选择思考程度");
+            assert_eq!(prompt.id, "control:effort:options-1");
+            assert_eq!(panel.controls.unwrap().effort.as_deref(), Some("high"));
+        }
         assert!(prompt.options[0].label.ends_with("当前"));
         assert_eq!(prompt.options.last().unwrap().label, "取消");
         key(&mut state, KeyCode::Down);
@@ -795,6 +804,60 @@ fn chat_controls_set_bound_model_and_permission_without_submitting_the_draft() {
         state.compose(106, 20).unwrap();
     }
     assert_eq!(submit_request(&mut state).text, "草稿");
+}
+
+#[test]
+fn chat_effort_shows_session_value_and_disables_all_entry_points_when_read_only() {
+    use crate::api::schema::AgentControlKind;
+    use crate::client::chat_controls::ChatControlAction;
+
+    let mut state = state();
+    key(&mut state, KeyCode::F(6));
+    for (supported, thinking, approval, reason, expected) in [
+        (
+            true,
+            false,
+            false,
+            Some("原生输入框有内容"),
+            Some("原生输入框有内容"),
+        ),
+        (true, true, false, None, Some("请等待当前回复完成")),
+        (true, false, true, None, Some("请先处理当前审批")),
+        (false, false, false, None, None),
+    ] {
+        let mut projection = projected();
+        let chat = projection.panes[0].codex_chat.as_mut().unwrap();
+        chat.thinking = thinking;
+        chat.control = Some(crate::api::schema::AgentControlState {
+            effort_supported: supported,
+            effort_read_only_reason: reason.map(str::to_owned),
+            approval: approval.then(|| control_menu("approval")),
+            model: Some("model-a fast".into()),
+            ..control_state()
+        });
+        state.set_snapshot(Box::new(projection));
+        let rows = frame_rows(&state.compose(106, 20).unwrap());
+        let screen = rows.join("").replace(' ', "");
+        assert!(screen.contains("F7模型model-afast"));
+        assert!(screen.contains("F8权限ask"));
+        assert_eq!(screen.contains("F9思考程度high"), supported);
+        let panel = state.desktop_chat_panels(106, 20).remove(0);
+        let bar = panel.controls.unwrap();
+        assert_eq!(bar.effort_read_only_reason.as_deref(), expected);
+        if let Some(reason) = expected {
+            assert!(screen.contains(reason));
+        }
+        assert!(!bar.can_open(AgentControlKind::Effort));
+        assert!(key(&mut state, KeyCode::F(9)).actions.is_empty());
+        let mut click = ClientShellInput::default();
+        state.desktop_chat_control(
+            panel.pane_id,
+            panel.binding,
+            ChatControlAction::Open(AgentControlKind::Effort),
+            &mut click,
+        );
+        assert!(click.actions.is_empty());
+    }
 }
 
 #[test]
