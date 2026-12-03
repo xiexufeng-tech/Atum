@@ -4,6 +4,7 @@ use crate::protocol::CodexChatAnswer;
 pub(super) struct QuestionCard {
     prompt: ChatQuestion,
     cursor: usize,
+    pub(super) custom: Option<Draft>,
     scroll: ScrollHandle,
     submission: Option<Submission>,
     error: Option<String>,
@@ -11,7 +12,7 @@ pub(super) struct QuestionCard {
 
 enum Submission {
     Sending {
-        option: usize,
+        answer: CodexChatAnswer,
         _timeout: gpui::Task<()>,
     },
     Accepted,
@@ -22,6 +23,7 @@ impl QuestionCard {
         Self {
             prompt,
             cursor: 0,
+            custom: None,
             scroll: ScrollHandle::new(),
             submission: None,
             error: None,
@@ -30,13 +32,20 @@ impl QuestionCard {
 
     fn finish(&mut self, answer: &CodexChatAnswer, error: Option<String>) -> bool {
         if self.prompt.id != answer.question_id
-            || !matches!(self.submission, Some(Submission::Sending { option, .. }) if option == answer.option)
+            || !matches!(&self.submission, Some(Submission::Sending { answer: pending, .. }) if pending == answer)
         {
             return false;
         }
         self.submission = error.is_none().then_some(Submission::Accepted);
+        if error.is_none() {
+            self.custom = None;
+        }
         self.error = error;
         true
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.submission.is_none()
     }
 
     pub(super) fn awaiting_ack(&self) -> bool {
@@ -68,7 +77,66 @@ impl Chat {
         cx.notify();
     }
 
-    fn answer(&mut self, question_id: &str, option: usize, cx: &mut Context<Self>) {
+    pub(super) fn choose_answer(
+        &mut self,
+        question_id: &str,
+        option: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(card) = &mut self.question else {
+            return;
+        };
+        if card.prompt.id != question_id
+            || !card.ready()
+            || option >= card.prompt.options.len()
+            || !crate::client::chat_option_enabled(&card.prompt, option)
+        {
+            return;
+        }
+        card.cursor = option;
+        if card.prompt.custom_option == Some(option) {
+            card.custom.get_or_insert_with(Draft::default);
+            card.error = None;
+            self.layout = None;
+            self.dragging = false;
+            self.focus.focus(window);
+            cx.notify();
+        } else {
+            card.custom = None;
+            self.answer(question_id, option, None, cx);
+        }
+    }
+
+    pub(super) fn cancel_custom_answer(&mut self) {
+        if let Some(card) = self.question.as_mut().filter(|card| card.ready()) {
+            card.custom = None;
+            self.layout = None;
+        }
+    }
+
+    pub(super) fn submit_custom_answer(&mut self, cx: &mut Context<Self>) {
+        let Some(card) = &self.question else {
+            return;
+        };
+        let (Some(option), Some(editor)) = (card.prompt.custom_option, card.custom.as_ref()) else {
+            return;
+        };
+        if editor.text.trim().is_empty() || editor.marked.is_some() {
+            return;
+        }
+        let id = card.prompt.id.clone();
+        let text = editor.text.clone();
+        self.answer(&id, option, Some(text), cx);
+    }
+
+    fn answer(
+        &mut self,
+        question_id: &str,
+        option: usize,
+        custom_text: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(card) = &mut self.question else {
             return;
         };
@@ -79,14 +147,16 @@ impl Chat {
         {
             return;
         }
+        let answer = CodexChatAnswer {
+            question_id: question_id.to_owned(),
+            option,
+            custom_text,
+        };
         let request = CodexChatSubmit {
             pane_id: self.target.pane_id.clone(),
             binding: self.target.binding.clone(),
             text: String::new(),
-            answer: Some(CodexChatAnswer {
-                question_id: question_id.to_owned(),
-                option,
-            }),
+            answer: Some(answer.clone()),
         };
         card.cursor = option;
         if self
@@ -103,22 +173,19 @@ impl Chat {
             let timeout = cx
                 .background_executor()
                 .timer(std::time::Duration::from_secs(12));
-            let answer = CodexChatAnswer {
-                question_id: question_id.to_owned(),
-                option,
-            };
+            let timeout_answer = answer.clone();
             let task = cx.spawn(async move |chat, cx| {
                 timeout.await;
                 let _ = chat.update(cx, |chat, cx| {
                     chat.answer_result(
-                        answer,
+                        timeout_answer,
                         Some("未收到回答确认。请检查终端后再试。".into()),
                         cx,
                     );
                 });
             });
             card.submission = Some(Submission::Sending {
-                option,
+                answer,
                 _timeout: task,
             });
         }
@@ -164,10 +231,12 @@ impl Chat {
                 // The question text precedes the option rows.
                 card.scroll.scroll_to_item(card.cursor + 1);
             }
-            "enter" if !event.is_held => {
+            "enter" | "space"
+                if !event.is_held && (key.key == "enter" || card.prompt.multi_select) =>
+            {
                 let id = card.prompt.id.clone();
                 let option = card.cursor;
-                self.answer(&id, option, cx);
+                self.choose_answer(&id, option, window, cx);
             }
             _ => {}
         }
@@ -207,6 +276,7 @@ impl Chat {
                     ),
             );
         for (index, option) in prompt.options.iter().enumerate() {
+            let enabled = crate::client::chat_option_enabled(prompt, index);
             let selected = index == card.cursor && (focused || card.submission.is_some());
             let id = prompt.id.clone();
             list = list.child(
@@ -222,8 +292,9 @@ impl Chat {
                     .child(
                         div()
                             .text_size(px(13.))
+                            .when(!enabled, |row| row.text_color(rgb(0x888888)))
                             .line_height(px(18.))
-                            .child(option.label.clone()),
+                            .child(crate::client::chat_option_label(prompt, index)),
                     )
                     .when(!option.description.is_empty(), |row| {
                         row.child(
@@ -234,13 +305,13 @@ impl Chat {
                                 .child(option.description.clone()),
                         )
                     })
-                    .when(ready, |button| {
+                    .when(ready && enabled, |button| {
                         button
                             .cursor_pointer()
                             .hover(|hover| hover.bg(rgb(0x393939)))
                             .on_click(cx.listener(move |chat, _, window, cx| {
                                 chat.focus.focus(window);
-                                chat.answer(&id, index, cx);
+                                chat.choose_answer(&id, index, window, cx);
                             }))
                     }),
             );
@@ -249,6 +320,8 @@ impl Chat {
             (Some(error), _) => error.as_str(),
             (_, Some(Submission::Sending { .. })) => "正在提交回答…",
             (_, Some(Submission::Accepted)) => "已提交回答",
+            _ if card.custom.is_some() => "Enter 提交　Esc 取消",
+            _ if focused && prompt.multi_select => "↑ ↓ 选择　空格或 Enter 确认",
             _ if focused => "↑ ↓ 选择　Enter 确认",
             _ => "点击选项回答 · F6 使用键盘",
         };
@@ -282,10 +355,11 @@ mod tests {
         let answer = |id: &str, option| CodexChatAnswer {
             question_id: id.to_owned(),
             option,
+            custom_text: None,
         };
         let sending = || {
             Some(Submission::Sending {
-                option: 1,
+                answer: answer("second", 1),
                 _timeout: gpui::Task::ready(()),
             })
         };
@@ -294,6 +368,7 @@ mod tests {
             header: String::new(),
             question: "Which target?".into(),
             options: Vec::new(),
+            ..Default::default()
         });
         card.submission = sending();
         assert!(!card.finish(&answer("first", 1), None));

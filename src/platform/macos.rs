@@ -1006,6 +1006,11 @@ fn process_argv(pid: u32) -> Option<Vec<String>> {
     procargs2_argv(&buf)
 }
 
+pub(crate) fn process_claude_config(pid: u32) -> Option<PathBuf> {
+    let raw = kern_procargs2(pid)?;
+    super::claude_config_from_env(procargs2_env(&raw)?)
+}
+
 /// Read a Atum agent identity hint from a process environment.
 pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
     if pid == 0 {

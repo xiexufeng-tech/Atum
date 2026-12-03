@@ -43,6 +43,24 @@ mod terminal_setup;
 mod timer;
 mod transport;
 
+fn chat_option_enabled(question: &crate::codex_transcript::ChatQuestion, index: usize) -> bool {
+    question.advance_option != Some(index) || !question.checked.is_empty()
+}
+
+fn chat_option_label(question: &crate::codex_transcript::ChatQuestion, index: usize) -> String {
+    let label = &question.options[index].label;
+    if question.multi_select && question.advance_option != Some(index) {
+        let mark = if question.checked.contains(&index) {
+            "☑"
+        } else {
+            "☐"
+        };
+        format!("{mark} {label}")
+    } else {
+        label.clone()
+    }
+}
+
 #[cfg(test)]
 use clipboard_forwarding::decode_clipboard_payload;
 use clipboard_forwarding::forward_clipboard;

@@ -5,16 +5,18 @@ use crate::codex_transcript::{ChatOption, ChatQuestion};
 use crate::ghostty::{CellStyle, CellWide, Terminal};
 use crate::protocol::CodexChatAnswer;
 
-struct Row {
-    text: String,
-    first_style: CellStyle,
-    indent: Option<u16>,
+pub(super) struct Row {
+    pub(super) text: String,
+    pub(super) highlighted: String,
+    pub(super) first_style: CellStyle,
+    pub(super) indent: Option<u16>,
 }
 
 impl Row {
-    fn read(terminal: &Terminal, y: usize) -> Option<Self> {
+    pub(super) fn read(terminal: &Terminal, y: usize) -> Option<Self> {
         let mut text = String::new();
         let mut first_style = None;
+        let mut highlighted = String::new();
         let mut indent = None;
         terminal
             .visit_styled_screen_row(y.try_into().ok()?, |x, wide, points, style| {
@@ -29,6 +31,9 @@ impl Row {
                             first_style.get_or_insert(style);
                             indent.get_or_insert(x);
                         }
+                        if style.bg_color.is_some() || style.inverse {
+                            highlighted.push(c);
+                        }
                         text.push(c);
                     }
                 }
@@ -37,6 +42,7 @@ impl Row {
         Some(Self {
             text: text.trim().to_owned(),
             first_style: first_style.unwrap_or_default(),
+            highlighted,
             indent,
         })
     }
@@ -55,7 +61,7 @@ impl Row {
     }
 }
 
-fn compact(text: &str) -> String {
+pub(super) fn compact(text: &str) -> String {
     text.chars().filter(|ch| !ch.is_whitespace()).collect()
 }
 
@@ -156,6 +162,19 @@ impl PaneRuntime {
         picker(&core.terminal, questions)
     }
 
+    pub(super) fn chat_question(
+        &self,
+        provider: crate::codex_transcript::ChatProvider,
+        questions: &[ChatQuestion],
+    ) -> Option<ChatQuestion> {
+        match provider {
+            crate::codex_transcript::ChatProvider::Codex => self.codex_question(questions),
+            crate::codex_transcript::ChatProvider::Claude => {
+                self.claude_picker(questions).map(|p| p.question)
+            }
+        }
+    }
+
     pub(crate) fn answer_codex_question(
         &self,
         binding: &str,
@@ -171,15 +190,29 @@ impl PaneRuntime {
         {
             return Err("终端正在处理输入，请稍后重试。".into());
         }
-        let (_, _, questions) = self.codex_chat.snapshot().ok_or_else(stale)?;
+        let (chat, _, questions) = self.codex_chat.snapshot().ok_or_else(stale)?;
+        let (question, bytes) = match chat.provider {
+            crate::codex_transcript::ChatProvider::Claude => {
+                let picker = self.claude_picker(&questions).ok_or_else(stale)?;
+                let bytes = picker.answer_bytes(answer).ok_or_else(stale)?;
+                (picker.question, bytes)
+            }
+            crate::codex_transcript::ChatProvider::Codex => {
+                let question = self.codex_question(&questions).ok_or_else(stale)?;
+                if answer.custom_text.is_some()
+                    || question.options.get(answer.option).is_none()
+                    || answer.option >= 9
+                {
+                    return Err(stale());
+                }
+                (question, vec![b'1' + answer.option as u8])
+            }
+        };
         let question = self
-            .codex_question(&questions)
-            .and_then(|q| self.codex_chat.present_question(binding, q))
+            .codex_chat
+            .present_question(binding, question)
             .ok_or_else(stale)?;
-        if question.id != answer.question_id
-            || question.options.get(answer.option).is_none()
-            || answer.option >= 9
-        {
+        if question.id != answer.question_id {
             return Err(stale());
         }
         // Reserve this question before queueing to prevent duplicate clicks,
@@ -190,11 +223,7 @@ impl PaneRuntime {
         {
             return Err(stale());
         }
-        let shortcut = b'1' + answer.option as u8;
-        if self
-            .try_send_bytes(bytes::Bytes::from(vec![shortcut]))
-            .is_err()
-        {
+        if self.try_send_bytes(bytes::Bytes::from(bytes)).is_err() {
             self.codex_chat
                 .set_question_submitted(binding, &question.id, false);
             return Err("终端输入队列暂不可用，请重试。".into());
@@ -226,6 +255,7 @@ mod tests {
                     row: None,
                 })
                 .into(),
+            ..Default::default()
         }
     }
 

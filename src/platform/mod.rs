@@ -717,6 +717,21 @@ pub fn process_agent_hint(_pid: u32) -> Option<crate::detect::Agent> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn claude_config_from_env(environ: &[u8]) -> Option<std::path::PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+    let get = |key: &[u8]| {
+        environ
+            .split(|&b| b == 0)
+            .find_map(|entry| entry.strip_prefix(key))
+            .filter(|value| !value.is_empty())
+            .map(|value| PathBuf::from(OsStr::from_bytes(value)))
+    };
+    get(b"CLAUDE_CONFIG_DIR=").or_else(|| Some(get(b"HOME=")?.join(".claude")))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn parse_agent_env_hint(environ: &[u8]) -> Option<crate::detect::Agent> {
     for record in environ.split(|&byte| byte == 0) {
         let Some(value) = record.strip_prefix(b"ATUM_AGENT=") else {

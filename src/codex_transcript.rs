@@ -1,4 +1,7 @@
-//! Read the visible conversation from the rollout owned by a pane's live Codex TUI.
+//! Project the visible conversation for the foreground CLI in each pane.
+mod claude;
+mod jsonl;
+use jsonl::Jsonl;
 mod daemon;
 mod files;
 mod resume;
@@ -13,6 +16,37 @@ use tokio::sync::Notify;
 
 use crate::detect::Agent;
 use crate::render_signal::RenderSignal;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ChatProvider {
+    #[default]
+    Codex,
+    Claude,
+}
+
+impl ChatProvider {
+    pub(crate) fn from_binding(binding: &str) -> Self {
+        if binding.starts_with("claude:") {
+            Self::Claude
+        } else {
+            Self::Codex
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+        }
+    }
+
+    fn binding(self, id: String) -> String {
+        match self {
+            Self::Codex => id,
+            Self::Claude => format!("claude:{id}"),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ChatRole {
@@ -35,8 +69,16 @@ pub(crate) struct ChatOption {
     pub(crate) row: Option<u16>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChatQuestion {
+    #[serde(default)]
+    pub(crate) multi_select: bool,
+    #[serde(default)]
+    pub(crate) checked: Vec<usize>,
+    #[serde(default)]
+    pub(crate) custom_option: Option<usize>,
+    #[serde(default)]
+    pub(crate) advance_option: Option<usize>,
     pub(crate) id: String,
     pub(crate) header: String,
     pub(crate) question: String,
@@ -45,6 +87,8 @@ pub(crate) struct ChatQuestion {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CodexChat {
+    #[serde(default)]
+    pub(crate) provider: ChatProvider,
     pub(crate) binding: String,
     pub(crate) messages: Vec<ChatMessage>,
     #[serde(default)]
@@ -129,6 +173,7 @@ struct Live {
     question_cursor: Option<(PathBuf, u64)>,
     ready: bool,
     daemon_cursor: Option<(PathBuf, u64)>,
+    claude_source: Option<claude::Source>,
     work: tokio::task::AbortHandle,
 }
 
@@ -162,14 +207,20 @@ impl Monitor {
     pub(crate) fn observe(
         &self,
         shell: u32,
-        pid: Option<u32>,
+        foreground: Option<(ChatProvider, u32)>,
         dirty: &Arc<RenderSignal>,
         wake: &Arc<Notify>,
         content_seq: &Arc<std::sync::atomic::AtomicU64>,
     ) {
-        let process = pid.and_then(Process::new);
+        let foreground =
+            foreground.and_then(|(provider, pid)| Some((provider, Process::new(pid)?)));
         let mut state = self.0.lock().unwrap();
-        if state.live.as_ref().map(|live| live.process) == process {
+        if state
+            .live
+            .as_ref()
+            .map(|live| (live.chat.provider, live.process))
+            == foreground
+        {
             return;
         }
         if let Some(previous) = state.live.take() {
@@ -183,7 +234,7 @@ impl Monitor {
                 }
             }
         }
-        if let Some(process) = process {
+        if let Some((provider, process)) = foreground {
             let owner = Arc::downgrade(&self.0);
             let dirty = dirty.clone();
             let wake = wake.clone();
@@ -191,26 +242,37 @@ impl Monitor {
                 .recording
                 .as_ref()
                 .and_then(|dir| dir.path().canonicalize().ok());
-            let work = tokio::spawn(follow(
-                shell,
-                process,
-                owner,
-                dirty,
-                wake,
-                recording,
-                content_seq.clone(),
-            ));
-            let binding = state.binding.bind(process, None);
+            let work = match provider {
+                ChatProvider::Codex => tokio::spawn(follow(
+                    shell,
+                    process,
+                    owner,
+                    dirty,
+                    wake,
+                    recording,
+                    content_seq.clone(),
+                )),
+                ChatProvider::Claude => tokio::spawn(claude::follow(
+                    process,
+                    owner,
+                    dirty,
+                    wake,
+                    content_seq.clone(),
+                )),
+            };
+            let binding = provider.binding(state.binding.bind(process, None));
             state.live = Some(Live {
                 process,
                 candidates: Vec::new(),
                 preview: TurnPreview::Inactive,
                 ready: state.binding.last_session.is_none(),
                 daemon_cursor: None,
+                claude_source: None,
                 questions: Vec::new(),
                 question_page: QuestionPage::default(),
                 question_cursor: None,
                 chat: CodexChat {
+                    provider,
                     binding,
                     messages: Vec::new(),
                     question: None,
@@ -222,12 +284,27 @@ impl Monitor {
         wake.notify_one();
     }
 
-    pub(crate) fn reported(&self, pid: u32, id: String, path: Option<PathBuf>) {
+    pub(crate) fn reported(
+        &self,
+        provider: ChatProvider,
+        pid: u32,
+        id: String,
+        path: Option<PathBuf>,
+    ) {
         if let Some(process) = Process::new(pid) {
+            if provider == ChatProvider::Claude && !rollout::valid_uuid(&id) {
+                return;
+            }
             self.0.lock().unwrap().reported = Some((
                 process,
                 id.clone(),
-                path.filter(|p| p.is_absolute() && rollout::rollout_id(p) == Some(id.as_str())),
+                path.filter(|p| {
+                    p.is_absolute()
+                        && match provider {
+                            ChatProvider::Codex => rollout::rollout_id(p) == Some(id.as_str()),
+                            ChatProvider::Claude => claude::transcript_matches(p, &id),
+                        }
+                }),
             ));
         }
     }
@@ -254,7 +331,20 @@ impl Monitor {
         {
             return None;
         }
-        question.id = live.question_page.present(&question.id);
+        // A new checkbox state or review summary is a new native presentation.
+        // Ignore terminal coordinates, which can change during a resize.
+        let mut identity = question.id.clone();
+        if live.chat.provider == ChatProvider::Claude {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut state = DefaultHasher::new();
+            question.question.hash(&mut state);
+            question.checked.hash(&mut state);
+            for option in &question.options {
+                option.label.hash(&mut state);
+            }
+            identity.push_str(&format!(":{:x}", state.finish()));
+        }
+        question.id = live.question_page.present(&identity);
         Some(question)
     }
 
@@ -293,15 +383,27 @@ impl Monitor {
     }
 
     pub(crate) fn matches(&self, binding: &str, shell: u32) -> bool {
-        let Some(process) = foreground_pid(shell).and_then(Process::new) else {
+        let Some((provider, process)) =
+            foreground_chat(shell).and_then(|(provider, pid)| Some((provider, Process::new(pid)?)))
+        else {
             return false;
         };
         let state = self.0.lock().unwrap();
         let Some(live) = &state.live else {
             return false;
         };
-        if !live.ready || live.process != process || live.chat.binding != binding {
+        if !live.ready
+            || live.chat.provider != provider
+            || live.process != process
+            || live.chat.binding != binding
+        {
             return false;
+        }
+        if provider == ChatProvider::Claude {
+            return live
+                .claude_source
+                .as_ref()
+                .is_some_and(|source| source.current(process, state.reported.as_ref()));
         }
         if let Some((file, offset)) = &live.daemon_cursor {
             return daemon::still_current(file, *offset);
@@ -452,10 +554,14 @@ async fn follow(
     }
 }
 
-pub(crate) fn foreground_pid(shell: u32) -> Option<u32> {
+pub(crate) fn foreground_chat(shell: u32) -> Option<(ChatProvider, u32)> {
     let job = crate::detect::foreground_job(shell)?;
     let (agent, _, pid) = crate::detect::identify_agent_process_in_job(&job)?;
-    (agent == Agent::Codex).then_some(pid)
+    match agent {
+        Agent::Codex => Some((ChatProvider::Codex, pid)),
+        Agent::Claude => Some((ChatProvider::Claude, pid)),
+        _ => None,
+    }
 }
 
 fn explicit_resume(shell: u32, pid: u32) -> Option<String> {
@@ -523,12 +629,14 @@ mod tests {
                 header: String::new(),
                 question: "Same title".into(),
                 options: Vec::new(),
+                ..Default::default()
             })
             .collect();
         let job = tokio::spawn(std::future::pending::<()>());
         monitor.0.lock().unwrap().live = Some(Live {
             process: Process { pid: 1, started: 1 },
             chat: CodexChat {
+                provider: ChatProvider::Codex,
                 binding: "current".into(),
                 messages: Vec::new(),
                 question: None,
@@ -537,6 +645,7 @@ mod tests {
             preview: TurnPreview::StatusOnly,
             ready: true,
             daemon_cursor: None,
+            claude_source: None,
             questions: questions.clone(),
             question_page: QuestionPage::default(),
             question_cursor: Some((record.path().to_owned(), 0)),

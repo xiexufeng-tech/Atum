@@ -3,7 +3,7 @@ mod question;
 
 use super::{ClientLoopEvent, CELL_HEIGHT, CELL_WIDTH};
 use crate::client::endpoint::ClientEndpointId;
-use crate::codex_transcript::{ChatMessage, ChatQuestion, ChatRole};
+use crate::codex_transcript::{ChatMessage, ChatProvider, ChatQuestion, ChatRole};
 use crate::protocol::{CodexChatResult, CodexChatSubmit};
 use draft::Draft;
 use gpui::{
@@ -25,15 +25,16 @@ pub(crate) struct DesktopChatPanel {
     pub(crate) endpoint_id: ClientEndpointId,
     pub(crate) rect: Rect,
     pub(crate) focused: bool,
+    pub(crate) provider: ChatProvider,
     pub(crate) messages: Vec<ChatMessage>,
     pub(crate) question: Option<ChatQuestion>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct Target {
-    endpoint_id: ClientEndpointId,
-    pane_id: String,
-    binding: String,
+pub(super) struct Target {
+    pub(super) endpoint_id: ClientEndpointId,
+    pub(super) pane_id: String,
+    pub(super) binding: String,
 }
 
 #[derive(Default)]
@@ -64,9 +65,19 @@ impl Panels {
                 self.focused_pane = Some(key.clone());
             }
             let view = self.editors.entry(key.clone()).or_insert_with(|| {
-                cx.new(|cx| Chat::new(key.clone(), input.clone(), terminal.clone(), window, cx))
+                cx.new(|cx| {
+                    Chat::new(
+                        key.clone(),
+                        p.provider,
+                        input.clone(),
+                        terminal.clone(),
+                        window,
+                        cx,
+                    )
+                })
             });
             view.update(cx, |chat, cx| {
+                chat.provider = p.provider;
                 chat.present_question(p.question, cx);
                 if chat.messages != p.messages {
                     let at_bottom =
@@ -98,7 +109,7 @@ impl Panels {
                     terminal.focus(window);
                 }
                 view.update(cx, |chat, _| {
-                    chat.draft.marked = None;
+                    chat.active_draft_mut().marked = None;
                     chat.layout = None;
                     chat.messages.clear();
                 });
@@ -112,7 +123,7 @@ impl Panels {
                     .read(cx)
                     .question
                     .as_ref()
-                    .is_some_and(|card| card.awaiting_ack())
+                    .is_some_and(|card| card.awaiting_ack() || card.custom.is_some())
         });
         self.visible = visible;
     }
@@ -127,6 +138,21 @@ impl Panels {
             true
         } else {
             false
+        }
+    }
+
+    pub(super) fn choose_option(
+        &self,
+        target: &Target,
+        question_id: &str,
+        option: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.visible.iter().any(|(visible, _)| visible == target) {
+            self.editors[target].update(cx, |chat, cx| {
+                chat.choose_answer(question_id, option, window, cx);
+            });
         }
     }
 
@@ -183,6 +209,7 @@ impl Panels {
 
 struct Chat {
     target: Target,
+    provider: ChatProvider,
     focus: FocusHandle,
     terminal: FocusHandle,
     input: mpsc::UnboundedSender<ClientLoopEvent>,
@@ -201,6 +228,7 @@ struct Chat {
 impl Chat {
     fn new(
         target: Target,
+        provider: ChatProvider,
         input: mpsc::UnboundedSender<ClientLoopEvent>,
         terminal: FocusHandle,
         window: &mut Window,
@@ -217,13 +245,14 @@ impl Chat {
         })
         .detach();
         cx.on_blur(&focus, window, |chat, _, cx| {
-            chat.draft.marked = None;
+            chat.active_draft_mut().marked = None;
             chat.dragging = false;
             cx.notify();
         })
         .detach();
         Self {
             target,
+            provider,
             focus,
             terminal,
             input,
@@ -281,17 +310,68 @@ impl Chat {
         cx.notify();
     }
 
+    fn active_draft(&self) -> &Draft {
+        self.question
+            .as_ref()
+            .and_then(|card| card.custom.as_ref())
+            .unwrap_or(&self.draft)
+    }
+
+    fn active_draft_mut(&mut self) -> &mut Draft {
+        self.question
+            .as_mut()
+            .and_then(|card| card.custom.as_mut())
+            .unwrap_or(&mut self.draft)
+    }
+
+    fn custom_answer_active(&self) -> bool {
+        self.question
+            .as_ref()
+            .is_some_and(|card| card.custom.is_some())
+    }
+
+    fn replace_editor_text(&mut self, range: Option<Range<usize>>, text: &str) {
+        if self.custom_answer_active() && text.chars().any(char::is_control) {
+            let text: String = text
+                .replace("\r\n", "\n")
+                .chars()
+                .filter_map(|c| match c {
+                    '\n' | '\r' | '\t' => Some(' '),
+                    c if c.is_control() => None,
+                    c => Some(c),
+                })
+                .collect();
+            self.active_draft_mut().replace(range, &text);
+        } else {
+            self.active_draft_mut().replace(range, text);
+        }
+    }
+
+    fn editor_enabled(&self) -> bool {
+        self.question
+            .as_ref()
+            .is_none_or(|card| card.custom.is_some() && card.ready())
+    }
+
+    fn submit_editor(&mut self, cx: &mut Context<Self>) {
+        if self.custom_answer_active() {
+            self.submit_custom_answer(cx);
+        } else {
+            self.submit(cx);
+        }
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         if key.modifiers.platform && key.key == "w" {
             window.remove_window();
             return;
         }
-        if self.question.is_some() {
+        if !self.editor_enabled() {
             self.question_key(event, window, cx);
             return;
         }
-        if self.draft.marked.is_some() {
+        if self.active_draft().marked.is_some() {
             return;
         }
         let shortcut = key.modifiers.platform || key.modifiers.control;
@@ -299,51 +379,65 @@ impl Chat {
         match key.key.as_str() {
             "v" if shortcut => {
                 if let Some(s) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.draft.replace(None, &s);
+                    self.replace_editor_text(None, &s);
                 }
             }
             "a" if shortcut => {
-                self.draft.anchor = 0;
-                self.draft.cursor = self.draft.text.len();
+                self.active_draft_mut().anchor = 0;
+                self.active_draft_mut().cursor = self.active_draft().text.len();
             }
             "c" | "x" if shortcut => {
-                let r = self.draft.selection();
+                let r = self.active_draft().selection();
                 if !r.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.draft.text[r].to_owned()));
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.active_draft().text[r].to_owned(),
+                    ));
                     if key.key == "x" {
-                        self.draft.replace(None, "");
+                        self.active_draft_mut().replace(None, "");
                     }
                 }
             }
-            "left" | "right" => self.draft.move_horizontal(key.key == "right", shift),
+            "left" | "right" => self
+                .active_draft_mut()
+                .move_horizontal(key.key == "right", shift),
             "up" | "down" => {
                 if let Some(layout) = &self.layout {
-                    if let Some(p) = layout.position_for_index(self.draft.cursor) {
+                    if let Some(p) = layout.position_for_index(self.active_draft().cursor) {
                         let dy = if key.key == "down" { 1.5 } else { -0.5 };
                         let index = self.index_at(p + point(px(0.), layout.line_height() * dy));
-                        self.draft.move_to(index, shift);
+                        self.active_draft_mut().move_to(index, shift);
                     }
                 }
             }
-            "home" => self.draft.move_to(0, shift),
-            "end" => self.draft.move_to(self.draft.text.len(), shift),
+            "home" => self.active_draft_mut().move_to(0, shift),
+            "end" => {
+                let end = self.active_draft().text.len();
+                self.active_draft_mut().move_to(end, shift);
+            }
             "backspace" | "delete" => {
-                if self.draft.selection().is_empty() {
-                    self.draft.move_horizontal(key.key == "delete", true);
+                if self.active_draft().selection().is_empty() {
+                    self.active_draft_mut()
+                        .move_horizontal(key.key == "delete", true);
                 }
-                self.draft.replace(None, "");
+                self.active_draft_mut().replace(None, "");
             }
             "enter" if shift => {
-                self.draft.replace(None, "\n");
+                if !self.custom_answer_active() {
+                    self.draft.replace(None, "\n");
+                }
             }
             "enter" => {
                 if !event.is_held {
-                    self.submit(cx);
+                    self.submit_editor(cx);
                 }
             }
             "escape" | "f6" => {
                 if !event.is_held {
-                    self.terminal.focus(window);
+                    if self.custom_answer_active() && key.key == "escape" {
+                        self.cancel_custom_answer();
+                    } else {
+                        self.terminal.focus(window);
+                    }
                 }
             }
             _ => return,
@@ -355,23 +449,32 @@ impl Chat {
     }
 
     fn index_at(&self, p: Point<Pixels>) -> usize {
-        self.layout.as_ref().map_or(self.draft.cursor, |layout| {
-            layout
-                .index_for_position(p)
-                .unwrap_or_else(|i| i)
-                .min(self.draft.text.len())
-        })
+        self.layout
+            .as_ref()
+            .map_or(self.active_draft().cursor, |layout| {
+                layout
+                    .index_for_position(p)
+                    .unwrap_or_else(|i| i)
+                    .min(self.active_draft().text.len())
+            })
     }
 
     fn editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let empty = self.draft.text.is_empty();
+        let draft = self.active_draft();
+        let cursor = draft.cursor;
+        let empty = draft.text.is_empty();
         let display = if empty {
-            "输入消息…".to_string()
+            if self.custom_answer_active() {
+                "输入自定义回答…"
+            } else {
+                "输入消息…"
+            }
+            .to_owned()
         } else {
-            format!("{}\u{200b}", self.draft.text)
+            format!("{}\u{200b}", draft.text)
         };
-        let selection = self.draft.selection();
-        let highlight = if let Some(r) = &self.draft.marked {
+        let selection = draft.selection();
+        let highlight = if let Some(r) = &draft.marked {
             Some((
                 r.clone(),
                 HighlightStyle {
@@ -398,7 +501,6 @@ impl Chat {
         self.layout = Some(layout.clone());
         let entity = cx.entity();
         let focus = self.focus.clone();
-        let cursor = self.draft.cursor;
         let focused = focus.is_focused(window);
         let composer = self.composer.clone();
         let follow_caret = std::mem::take(&mut self.follow_caret);
@@ -453,7 +555,8 @@ impl Chat {
                 MouseButton::Left,
                 cx.listener(|chat, event: &gpui::MouseDownEvent, _, cx| {
                     let index = chat.index_at(event.position);
-                    chat.draft.move_to(index, event.modifiers.shift);
+                    chat.active_draft_mut()
+                        .move_to(index, event.modifiers.shift);
                     chat.dragging = true;
                     cx.notify();
                 }),
@@ -461,7 +564,7 @@ impl Chat {
             .on_mouse_move(cx.listener(|chat, event: &gpui::MouseMoveEvent, _, cx| {
                 if chat.dragging && event.pressed_button == Some(MouseButton::Left) {
                     let index = chat.index_at(event.position);
-                    chat.draft.move_to(index, true);
+                    chat.active_draft_mut().move_to(index, true);
                     cx.notify();
                 }
             }))
@@ -495,16 +598,16 @@ impl Render for Chat {
         if self.messages.is_empty() && self.question.is_none() {
             history = history.child(div().text_size(px(12.)).text_color(rgb(0x999999)).child(
                 if self.target.binding.is_empty() {
-                    "正在连接 Codex 会话…"
+                    format!("正在连接 {} 会话…", self.provider.label())
                 } else {
-                    "暂无消息"
+                    "暂无消息".to_owned()
                 },
             ));
         }
         for message in &self.messages {
             let label = match message.role {
                 ChatRole::User => "你",
-                ChatRole::Assistant => "Codex",
+                ChatRole::Assistant => self.provider.label(),
                 ChatRole::Activity => "终端实况",
             };
             history = history.child(
@@ -525,10 +628,13 @@ impl Render for Chat {
                     ),
             );
         }
-        let enabled = self.pending.is_none()
-            && !self.target.binding.is_empty()
-            && !self.draft.text.trim().is_empty()
-            && self.draft.marked.is_none();
+        let enabled = if self.custom_answer_active() {
+            self.question.as_ref().is_some_and(|card| card.ready())
+        } else {
+            self.pending.is_none()
+        } && !self.target.binding.is_empty()
+            && !self.active_draft().text.trim().is_empty()
+            && self.active_draft().marked.is_none();
         let send = div()
             .id("send")
             .flex_none()
@@ -538,7 +644,9 @@ impl Render for Chat {
             .text_size(px(12.))
             .bg(rgb(if enabled { 0xdddddd } else { 0x333333 }))
             .text_color(rgb(if enabled { 0x151515 } else { 0x999999 }))
-            .child(if self.pending.is_some() {
+            .child(if self.custom_answer_active() {
+                "确认"
+            } else if self.pending.is_some() {
                 "发送中"
             } else {
                 "发送"
@@ -546,7 +654,7 @@ impl Render for Chat {
             .when(enabled, |button| {
                 button
                     .cursor_pointer()
-                    .on_click(cx.listener(|chat, _, _, cx| chat.submit(cx)))
+                    .on_click(cx.listener(|chat, _, _, cx| chat.submit_editor(cx)))
             });
         div()
             .size_full()
@@ -568,7 +676,7 @@ impl Render for Chat {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .border_b_1()
                     .border_color(rgb(0x383838))
-                    .child("Chat"),
+                    .child(format!("{} Chat", self.provider.label())),
             )
             .child(history)
             .when_some(self.error.clone(), |panel, error| {
@@ -582,9 +690,12 @@ impl Render for Chat {
                 )
             })
             .map(|panel| {
-                if self.question.is_some() {
+                let panel = if self.question.is_some() {
                     panel.child(self.question_card(window, cx))
                 } else {
+                    panel
+                };
+                if self.question.is_none() || self.custom_answer_active() {
                     panel.child(
                         div()
                             .flex_none()
@@ -599,6 +710,8 @@ impl Render for Chat {
                             .child(self.editor(window, cx))
                             .child(send),
                     )
+                } else {
+                    panel
                 }
             })
     }
@@ -612,9 +725,10 @@ impl EntityInputHandler for Chat {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let r = self.draft.from_utf16(r);
-        *actual = Some(self.draft.to_utf16(r.clone()));
-        Some(self.draft.text[r].to_owned())
+        let draft = self.active_draft();
+        let r = draft.from_utf16(r);
+        *actual = Some(draft.to_utf16(r.clone()));
+        Some(draft.text[r].to_owned())
     }
 
     fn selected_text_range(
@@ -623,18 +737,22 @@ impl EntityInputHandler for Chat {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        let draft = self.active_draft();
         Some(UTF16Selection {
-            range: self.draft.to_utf16(self.draft.selection()),
-            reversed: self.draft.anchor > self.draft.cursor,
+            range: draft.to_utf16(draft.selection()),
+            reversed: draft.anchor > draft.cursor,
         })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.draft.marked.clone().map(|r| self.draft.to_utf16(r))
+        self.active_draft()
+            .marked
+            .clone()
+            .map(|r| self.active_draft().to_utf16(r))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.draft.marked = None;
+        self.active_draft_mut().marked = None;
         cx.notify();
     }
 
@@ -645,10 +763,10 @@ impl EntityInputHandler for Chat {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.question.is_some() {
+        if !self.editor_enabled() {
             return;
         }
-        self.draft.replace(range, text);
+        self.replace_editor_text(range, text);
         self.follow_caret = true;
         cx.notify();
     }
@@ -661,10 +779,10 @@ impl EntityInputHandler for Chat {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.question.is_some() {
+        if !self.editor_enabled() {
             return;
         }
-        self.draft.compose(range, text, selected);
+        self.active_draft_mut().compose(range, text, selected);
         self.follow_caret = true;
         cx.notify();
     }
@@ -677,7 +795,7 @@ impl EntityInputHandler for Chat {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let layout = self.layout.as_ref()?;
-        let index = self.draft.from_utf16(r).start;
+        let index = self.active_draft().from_utf16(r).start;
         Some(Bounds::new(
             layout.position_for_index(index).unwrap_or(bounds.origin),
             size(px(1.), layout.line_height()),
@@ -691,6 +809,6 @@ impl EntityInputHandler for Chat {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let i = self.index_at(p);
-        Some(self.draft.to_utf16(i..i).start)
+        Some(self.active_draft().to_utf16(i..i).start)
     }
 }

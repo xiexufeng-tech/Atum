@@ -1,13 +1,12 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::{ChatMessage, ChatQuestion, ChatRole};
 
-const MAX_LINE: usize = 4 * 1024 * 1024;
-const MAX_BATCH: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_LINE: usize = 4 * 1024 * 1024;
 const MAX_MESSAGES: usize = 96;
 const MAX_TEXT: usize = 48 * 1024;
 
@@ -68,9 +67,7 @@ pub(super) struct Reader {
     hint: Option<String>,
     headers_complete: bool,
     selected: Option<(PathBuf, String)>,
-    offset: u64,
-    partial: Vec<u8>,
-    skipping_line: bool,
+    tail: super::Jsonl,
     last_format: Option<bool>,
     turn_active: bool,
     current_user_confirmed: bool,
@@ -113,9 +110,7 @@ impl Reader {
     }
 
     fn reset(&mut self) {
-        self.offset = 0;
-        self.partial.clear();
-        self.skipping_line = false;
+        self.tail = super::Jsonl::default();
         self.last_format = None;
         self.messages.clear();
         self.clear_questions();
@@ -139,10 +134,10 @@ impl Reader {
     }
 
     pub(super) fn question_cursor(&self) -> Option<(PathBuf, u64)> {
-        if self.questions.is_empty() || self.skipping_line || !self.partial.is_empty() {
+        if self.questions.is_empty() || !self.tail.complete() {
             return None;
         }
-        Some((self.selected.as_ref()?.0.clone(), self.offset))
+        Some((self.selected.as_ref()?.0.clone(), self.tail.offset))
     }
 
     /// Keep a byte cursor and retain unfinished records across reads. Large tool
@@ -151,46 +146,16 @@ impl Reader {
         let Some((path, id)) = self.selected.clone() else {
             return Ok((false, false));
         };
-        let mut file = File::open(&path)?;
-        let length = file.metadata()?.len();
-        let truncated = length < self.offset;
-        if truncated {
-            self.reset();
-        }
-        if length == self.offset {
-            return Ok((truncated, false));
-        }
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut input = file.take(MAX_BATCH);
-        let mut buf = [0; 16384];
-        let mut changed = truncated;
-        loop {
-            let n = input.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let mut tail = std::mem::take(&mut self.tail);
+        let result = tail.read(&path, |record| match record {
+            Some(record) => self.event(&id, record),
+            None => {
+                self.reset();
+                true
             }
-            self.offset += n as u64;
-            for part in buf[..n].split_inclusive(|b| *b == b'\n') {
-                if !self.skipping_line {
-                    if part.len() + self.partial.len() > MAX_LINE {
-                        self.skipping_line = true;
-                        self.partial.clear();
-                    } else {
-                        self.partial.extend_from_slice(part);
-                    }
-                }
-                if part.ends_with(b"\n") {
-                    if !self.skipping_line {
-                        if let Ok(event) = serde_json::from_slice::<Value>(&self.partial) {
-                            changed |= self.event(&id, &event);
-                        }
-                    }
-                    self.partial.clear();
-                    self.skipping_line = false;
-                }
-            }
-        }
-        Ok((changed, self.offset < length))
+        });
+        self.tail = tail;
+        result
     }
 
     fn clear_questions(&mut self) -> bool {
@@ -342,11 +307,7 @@ impl Reader {
         if text.trim().is_empty() {
             return false;
         }
-        if text.len() > MAX_TEXT {
-            let boundary = text.floor_char_boundary(MAX_TEXT - '…'.len_utf8());
-            text.truncate(boundary);
-            text.push('…');
-        }
+        limit_text(&mut text);
         if role == ChatRole::User {
             self.current_user_confirmed = true;
         }
@@ -359,21 +320,32 @@ impl Reader {
             return false;
         }
         self.last_format = Some(modern);
-        self.messages.push(msg);
-        let mut bytes = 0;
-        let keep = self
-            .messages
-            .iter()
-            .rev()
-            .take(MAX_MESSAGES)
-            .take_while(|m| {
-                bytes += m.text.len();
-                bytes <= MAX_TEXT
-            })
-            .count();
-        self.messages.drain(..self.messages.len() - keep);
+        push_message(&mut self.messages, msg);
         true
     }
+}
+
+pub(super) fn limit_text(text: &mut String) {
+    if text.len() > MAX_TEXT {
+        let boundary = text.floor_char_boundary(MAX_TEXT - '…'.len_utf8());
+        text.truncate(boundary);
+        text.push('…');
+    }
+}
+
+pub(super) fn push_message(messages: &mut Vec<ChatMessage>, msg: ChatMessage) {
+    messages.push(msg);
+    let mut bytes = 0;
+    let keep = messages
+        .iter()
+        .rev()
+        .take(MAX_MESSAGES)
+        .take_while(|m| {
+            bytes += m.text.len();
+            bytes <= MAX_TEXT
+        })
+        .count();
+    messages.drain(..messages.len() - keep);
 }
 
 fn visible_message(payload: &Value) -> Option<(ChatRole, String, bool)> {

@@ -1,10 +1,11 @@
 use super::*;
-use crate::codex_transcript::{ChatOption, ChatQuestion};
+use crate::codex_transcript::{ChatOption, ChatProvider, ChatQuestion};
 
 pub(super) struct Picker {
     pub(super) id: String,
     pub(super) selected: usize,
-    pub(super) pending: Option<usize>,
+    pub(super) pending: Option<crate::protocol::CodexChatAnswer>,
+    pub(super) custom: Option<TextEditor>,
     offset: usize,
     reveal_selection: bool,
 }
@@ -15,6 +16,7 @@ impl Picker {
             id: question.id.clone(),
             selected: 0,
             pending: None,
+            custom: None,
             offset: 0,
             reveal_selection: false,
         }
@@ -38,8 +40,20 @@ impl Picker {
         key: &crate::input::TerminalKey,
         hit: &PickerHit,
     ) -> Option<usize> {
-        if key.kind == KeyEventKind::Release || !key.modifiers.is_empty() || self.pending.is_some()
-        {
+        if key.kind == KeyEventKind::Release || self.pending.is_some() {
+            return None;
+        }
+        if let Some(custom) = &mut self.custom {
+            if key.code == KeyCode::Enter
+                && key.modifiers.is_empty()
+                && key.kind == KeyEventKind::Press
+            {
+                return Some(self.selected);
+            }
+            custom.handle_key(key);
+            return None;
+        }
+        if !key.modifiers.is_empty() {
             return None;
         }
         match key.code {
@@ -47,7 +61,12 @@ impl Picker {
             KeyCode::Down => self.move_by(1, hit.count),
             KeyCode::PageUp => self.scroll(-(hit.rect.height as isize)),
             KeyCode::PageDown => self.scroll(hit.rect.height as isize),
-            KeyCode::Enter if key.kind == KeyEventKind::Press => return Some(self.selected),
+            KeyCode::Enter | KeyCode::Char(' ')
+                if key.kind == KeyEventKind::Press
+                    && (key.code == KeyCode::Enter || hit.multi_select) =>
+            {
+                return Some(self.selected)
+            }
             _ => {}
         }
         None
@@ -62,6 +81,7 @@ pub(super) struct OptionHit {
 pub(super) struct PickerHit {
     pub(super) id: String,
     pub(super) count: usize,
+    pub(super) multi_select: bool,
     pub(super) rect: Rect,
     pub(super) options: Vec<OptionHit>,
 }
@@ -72,6 +92,7 @@ pub(super) fn native_option_rect(
     frame: &FrameData,
     area: Rect,
     pane: &crate::protocol::PaneSurfacePane,
+    provider: ChatProvider,
     index: usize,
     option: &ChatOption,
 ) -> Option<Rect> {
@@ -100,6 +121,9 @@ pub(super) fn native_option_rect(
         text.push_str(&cell.symbol);
         x += unicode_width::UnicodeWidthStr::width(cell.symbol.as_str()).max(1);
     }
+    if provider == ChatProvider::Claude {
+        return crate::pane::claude_option_row_matches(&text, index, option).then_some(rect);
+    }
     let text = text.trim_start().trim_start_matches('›').trim_start();
     let text = text.strip_prefix(&format!("{}.", index + 1))?.trim();
     crate::pane::codex_option_label_matches(text, &option.label).then_some(rect)
@@ -124,7 +148,9 @@ pub(super) fn render(
     let mut ranges = Vec::with_capacity(question.options.len());
     for (index, option) in question.options.iter().enumerate() {
         let selected = picker.selected == index;
-        let style = if selected {
+        let style = if !crate::client::chat_option_enabled(question, index) {
+            Style::default().fg(palette.overlay0)
+        } else if selected {
             Style::default()
                 .fg(palette.text)
                 .bg(palette.surface0)
@@ -134,7 +160,11 @@ pub(super) fn render(
         };
         let marker = if selected { "›" } else { " " };
         let mut option_lines = vec![Line::styled(
-            format!("{marker} {}. {}", index + 1, option.label),
+            format!(
+                "{marker} {}. {}",
+                index + 1,
+                crate::client::chat_option_label(question, index)
+            ),
             style,
         )];
         option_lines.extend(
@@ -189,6 +219,7 @@ pub(super) fn render(
     PickerHit {
         id: question.id.clone(),
         count: question.options.len(),
+        multi_select: question.multi_select,
         rect,
         options,
     }

@@ -87,7 +87,7 @@ fn history<'a>(chat: &'a CodexChat, palette: &Palette) -> Paragraph<'a> {
         }
         let label = match message.role {
             ChatRole::User => "You",
-            ChatRole::Assistant => "Codex",
+            ChatRole::Assistant => chat.provider.label(),
             ChatRole::Activity => "Live",
         };
         lines.push(Line::styled(label, heading));
@@ -136,7 +136,13 @@ pub(super) fn render(
         let title = Style::default()
             .fg(palette.text)
             .add_modifier(Modifier::BOLD);
-        buffer.set_stringn(x, rect.y, "Codex Chat", usize::from(width), title);
+        buffer.set_stringn(
+            x,
+            rect.y,
+            format!("{} Chat", chat.provider.label()),
+            usize::from(width),
+            title,
+        );
         let mut body = Rect::new(x, rect.y + 1, width, rect.height.saturating_sub(2));
         let picker = chat.question.as_ref().map(|prompt| {
             let picker = draft.picker.get_or_insert_with(|| Picker::new(prompt));
@@ -146,7 +152,9 @@ pub(super) fn render(
             let mut hit = question::render(prompt, picker, body, &mut buffer, palette);
             body.height = hit.rect.y.saturating_sub(body.y);
             for (index, option) in prompt.options.iter().enumerate() {
-                if let Some(rect) = question::native_option_rect(frame, area, pane, index, option) {
+                if let Some(rect) =
+                    question::native_option_rect(frame, area, pane, chat.provider, index, option)
+                {
                     hit.options.push(OptionHit { index, rect });
                 }
             }
@@ -166,21 +174,38 @@ pub(super) fn render(
             .render(body, &mut buffer);
         let editor = Rect::new(x, rect.bottom() - 1, width, 1);
         let cursor = if let Some(picker) = &draft.picker {
-            let hint = if picker.pending.is_some() {
-                "正在提交回答…"
-            } else if focused {
-                "↑↓ 选择 · Enter 确认"
+            if let Some(custom) = picker.custom.as_ref().filter(|_| picker.pending.is_none()) {
+                let cursor =
+                    text_editor::render(&mut buffer, editor, custom, style.bg(palette.surface0));
+                if custom.is_empty() {
+                    buffer.set_stringn(
+                        editor.x,
+                        editor.y,
+                        "输入自定义回答 · Enter 提交",
+                        usize::from(width),
+                        style.bg(palette.surface0).fg(palette.subtext0),
+                    );
+                }
+                cursor
             } else {
-                "F6 选择回答"
-            };
-            buffer.set_stringn(
-                editor.x,
-                editor.y,
-                hint,
-                usize::from(width),
-                Style::default().fg(palette.subtext0),
-            );
-            None
+                let hint = if picker.pending.is_some() {
+                    "正在提交回答…"
+                } else if focused && chat.question.as_ref().is_some_and(|q| q.multi_select) {
+                    "↑↓ 选择 · 空格或 Enter 确认"
+                } else if focused {
+                    "↑↓ 选择 · Enter 确认"
+                } else {
+                    "F6 选择回答"
+                };
+                buffer.set_stringn(
+                    editor.x,
+                    editor.y,
+                    hint,
+                    usize::from(width),
+                    Style::default().fg(palette.subtext0),
+                );
+                None
+            }
         } else {
             text_editor::render(
                 &mut buffer,
@@ -240,7 +265,11 @@ impl ClientShellState {
             .as_ref()
             .and_then(|target| self.chat.drafts.get_mut(target))
         {
-            if draft.picker.is_none() {
+            if let Some(picker) = &mut draft.picker {
+                if let Some(custom) = picker.custom.as_mut().filter(|_| picker.pending.is_none()) {
+                    custom.insert(text);
+                }
+            } else {
                 draft.editor.insert(text);
             }
         }
@@ -274,7 +303,18 @@ impl ClientShellState {
         };
         if toggle || key.code == KeyCode::Esc {
             if key.kind == KeyEventKind::Press {
-                self.chat.focused = None;
+                let cancelled = key.code == KeyCode::Esc
+                    && self
+                        .chat
+                        .drafts
+                        .get_mut(&target)
+                        .and_then(|draft| draft.picker.as_mut())
+                        .is_some_and(|picker| {
+                            picker.pending.is_none() && picker.custom.take().is_some()
+                        });
+                if !cancelled {
+                    self.chat.focused = None;
+                }
             }
         } else if let Some(hit) = self
             .hits
@@ -291,7 +331,8 @@ impl ClientShellState {
             {
                 if let Some(option) = picker.handle_key(key, hit) {
                     let id = picker.id.clone();
-                    self.submit_chat_answer(&target, &id, option, outcome);
+                    let custom_text = picker.custom.as_ref().map(ToString::to_string);
+                    self.choose_chat_answer(&target, &id, option, custom_text, outcome);
                 }
             }
         } else if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::empty() {
@@ -339,11 +380,12 @@ impl ClientShellState {
         true
     }
 
-    fn submit_chat_answer(
+    fn choose_chat_answer(
         &mut self,
         target: &ChatTarget,
         id: &str,
         option: usize,
+        custom_text: Option<String>,
         outcome: &mut ClientShellInput,
     ) {
         let question = self
@@ -353,9 +395,11 @@ impl ClientShellState {
             .and_then(|p| p.codex_chat.as_ref())
             .filter(|chat| chat.binding == target.binding)
             .and_then(|chat| chat.question.as_ref());
-        if !question.is_some_and(|q| q.id == id && option < q.options.len()) {
+        let Some(question) = question.filter(|q| {
+            q.id == id && option < q.options.len() && crate::client::chat_option_enabled(q, option)
+        }) else {
             return;
-        }
+        };
         let Some(picker) = self
             .chat
             .drafts
@@ -368,12 +412,28 @@ impl ClientShellState {
             return;
         }
         picker.selected = option;
-        picker.pending = Some(option);
+        if question.custom_option == Some(option) {
+            let Some(text) = custom_text.as_ref() else {
+                picker.custom.get_or_insert_with(TextEditor::default);
+                self.chat.focused = Some(target.clone());
+                return;
+            };
+            if text.trim().is_empty() {
+                return;
+            }
+        } else {
+            picker.custom = None;
+        }
+        let answer = crate::protocol::CodexChatAnswer {
+            question_id: id.to_owned(),
+            option,
+            custom_text,
+        };
+        picker.pending = Some(answer.clone());
         outcome.requests.push(crate::protocol::codex_chat_answer(
             target.pane_id.clone(),
             target.binding.clone(),
-            id.to_owned(),
-            option,
+            answer,
         ));
     }
 
@@ -396,7 +456,7 @@ impl ClientShellState {
         else {
             return false;
         };
-        if picker.id != answer.question_id || picker.pending != Some(answer.option) {
+        if picker.id != answer.question_id || picker.pending.as_ref() != Some(answer) {
             return false;
         }
         if let Some(reason) = error {
@@ -464,7 +524,17 @@ impl ClientShellState {
                         outcome,
                     );
                 }
-                self.submit_chat_answer(&target, &id, index, outcome);
+                if let Some(host) = crate::client::desktop::current() {
+                    host.choose_chat_option(
+                        self.active_endpoint_id.clone(),
+                        target.pane_id,
+                        target.binding,
+                        id,
+                        index,
+                    );
+                } else {
+                    self.choose_chat_answer(&target, &id, index, None, outcome);
+                }
                 outcome.repaint = true;
                 return true;
             }
@@ -560,6 +630,7 @@ impl ClientShellState {
                     pane_id: hit.target.pane_id.clone(),
                     binding: chat.binding.clone(),
                     rect: hit.rect,
+                    provider: chat.provider,
                     messages: chat.messages.clone(),
                     question: chat.question.clone(),
                 })

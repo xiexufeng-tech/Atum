@@ -174,21 +174,25 @@ pub(super) fn snapshot_with_completions(
                         .runtime_for_pane_in_workspace(&app.terminal_runtimes, ws, id)
                 })
                 .and_then(|runtime| {
-                    use crate::codex_transcript::{ChatMessage, ChatRole, TurnPreview};
+                    use crate::codex_transcript::{
+                        ChatMessage, ChatProvider, ChatRole, TurnPreview,
+                    };
                     let (mut chat, preview) = runtime.codex_chat()?;
                     if let Some(last) = chat.messages.last().filter(|m| {
                         chat.question.is_none()
                             && preview != TurnPreview::Inactive
-                            && m.role == ChatRole::User
+                            && (m.role == ChatRole::User
+                                || (chat.provider == ChatProvider::Claude
+                                    && preview == TurnPreview::StatusOnly))
                     }) {
                         let text = if pane.agent_status == crate::api::schema::AgentStatus::Blocked
                         {
                             "等待终端确认…".to_owned()
                         } else {
                             (preview == TurnPreview::PlainReply)
-                                .then(|| runtime.codex_live_reply(&last.text))
+                                .then(|| runtime.chat_live_reply(chat.provider, &last.text))
                                 .flatten()
-                                .unwrap_or_else(|| "Codex 正在处理…".into())
+                                .unwrap_or_else(|| format!("{} 正在处理…", chat.provider.label()))
                         };
                         chat.messages.push(ChatMessage {
                             role: ChatRole::Activity,
@@ -707,6 +711,7 @@ mod tests {
                 focused: false,
                 right_click_passthrough: false,
                 codex_chat: Some(CodexChat {
+                    provider: Default::default(),
                     binding: n.to_string(),
                     question: None,
                     messages: vec![

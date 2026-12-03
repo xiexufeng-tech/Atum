@@ -26,9 +26,11 @@ use crate::render_signal::RenderSignal;
 
 mod agent_detection;
 mod background_agent;
+mod claude_question;
 mod codex_composer;
 mod codex_live;
 mod codex_question;
+pub(crate) use claude_question::row_matches as claude_option_row_matches;
 pub(crate) use codex_question::matches_label as codex_option_label_matches;
 mod cursor;
 mod input;
@@ -807,12 +809,12 @@ struct ProcessProbeResult {
 }
 
 impl ProcessProbeResult {
-    fn codex_pid(&self, shell: u32) -> Option<u32> {
+    fn chat_process(&self, shell: u32) -> Option<(crate::codex_transcript::ChatProvider, u32)> {
         // An inherited ATUM_AGENT hint alone cannot authorize chat input.
-        if self.agent != Some(Agent::Codex) {
+        if !matches!(self.agent, Some(Agent::Codex | Agent::Claude)) {
             return None;
         }
-        crate::codex_transcript::foreground_pid(shell)
+        crate::codex_transcript::foreground_chat(shell)
     }
 }
 
@@ -1074,7 +1076,7 @@ fn spawn_basic_detection_task(
                 let probe = probe_foreground_process(pid, foreground_pgid);
                 codex_chat.observe(
                     pid,
-                    probe.codex_pid(pid),
+                    probe.chat_process(pid),
                     &render_dirty,
                     &render_notify,
                     &content_seq,
@@ -3059,7 +3061,7 @@ impl PaneRuntime {
                             let probe = probe_foreground_process(pid, foreground_pgid);
                             codex_chat.observe(
                                 pid,
-                                probe.codex_pid(pid),
+                                probe.chat_process(pid),
                                 &render_dirty,
                                 &render_notify,
                                 &text_content_seq,
@@ -3910,10 +3912,6 @@ impl PaneRuntime {
             .or_else(|| self.reported_cwd.lock().ok().and_then(|cwd| cwd.clone()))
     }
 
-    fn foreground_codex_pid(&self) -> Option<u32> {
-        crate::codex_transcript::foreground_pid(self.child_pid()?)
-    }
-
     pub(crate) fn codex_chat(
         &self,
     ) -> Option<(
@@ -3922,7 +3920,7 @@ impl PaneRuntime {
     )> {
         let (mut chat, preview, questions) = self.codex_chat.snapshot()?;
         chat.question = self
-            .codex_question(&questions)
+            .chat_question(chat.provider, &questions)
             .and_then(|q| self.codex_chat.present_question(&chat.binding, q));
         Some((chat, preview))
     }
@@ -3936,9 +3934,19 @@ impl PaneRuntime {
             .is_some_and(|shell| self.codex_chat.matches(binding, shell))
     }
 
-    pub(crate) fn report_codex_rollout(&self, id: String, path: Option<std::path::PathBuf>) {
-        if let Some(pid) = self.foreground_codex_pid() {
-            self.codex_chat.reported(pid, id, path);
+    pub(crate) fn report_chat_session(
+        &self,
+        provider: crate::codex_transcript::ChatProvider,
+        id: String,
+        path: Option<std::path::PathBuf>,
+    ) {
+        if let Some((active, pid)) = self
+            .child_pid()
+            .and_then(crate::codex_transcript::foreground_chat)
+        {
+            if provider == active {
+                self.codex_chat.reported(provider, pid, id, path);
+            }
         }
     }
 

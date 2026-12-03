@@ -277,3 +277,7 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
 pub fn show_desktop_notification(_title: &str, _body: Option<&str>) -> std::io::Result<bool> {
     Ok(false)
 }
+
+pub(crate) fn process_claude_config(_pid: u32) -> Option<PathBuf> {
+    None
+}

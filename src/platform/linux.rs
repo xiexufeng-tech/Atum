@@ -785,6 +785,15 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }
 
+pub(crate) fn process_claude_config(pid: u32) -> Option<PathBuf> {
+    let (_, comm, state) = process_pgrp_comm_and_state(pid)?;
+    if !process_allows_remote_memory_read(state, &comm, running_inside_wsl()) {
+        return None;
+    }
+    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    super::claude_config_from_env(&raw)
+}
+
 /// Read a Atum agent identity hint from a process environment.
 pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
     if pid == 0 {

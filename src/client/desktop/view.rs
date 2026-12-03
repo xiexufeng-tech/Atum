@@ -72,6 +72,14 @@ impl Desktop {
                             }
                             cx.notify();
                         }
+                        Effect::ChooseChatOption {
+                            target,
+                            question_id,
+                            option,
+                        } => {
+                            view.panels
+                                .choose_option(&target, &question_id, option, window, cx);
+                        }
                         Effect::ChatSubmitResult {
                             endpoint_id,
                             result,

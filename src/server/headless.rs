@@ -1159,7 +1159,7 @@ impl HeadlessServer {
         client_id: u64,
         request: &protocol::CodexChatSubmit,
     ) -> Result<(), String> {
-        let inactive = || "Codex 会话已切换或退出。消息未发送。".to_owned();
+        let inactive = || "会话已切换或退出。消息未发送。".to_owned();
         if self.handoff_in_progress
             || !self
                 .clients
@@ -1201,9 +1201,11 @@ impl HeadlessServer {
             .terminal_id(id)
             .and_then(|id| self.app.state.terminals.get(id))
             .is_some_and(|terminal| terminal.state == crate::detect::AgentState::Blocked)
-            || !runtime.codex_composer_empty()
+            || !runtime.chat_composer_empty(crate::codex_transcript::ChatProvider::from_binding(
+                &request.binding,
+            ))
         {
-            return Err("请先在左侧 Codex 完成当前交互或清空草稿，再发送消息。".into());
+            return Err("请先在左侧终端完成当前交互或清空草稿，再发送消息。".into());
         }
         let bytes = app::codex_chat_submission(runtime, &request.text);
         runtime

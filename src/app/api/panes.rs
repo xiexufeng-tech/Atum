@@ -1635,11 +1635,17 @@ impl App {
         });
         let applied =
             report_is_newer && self.session_report_applied(ws_idx, pane_id, session_ref.as_ref());
-        if applied && params.source == "atum:codex" && agent_label == "codex" {
+        use crate::codex_transcript::ChatProvider;
+        let provider = match (params.source.as_str(), agent_label.as_str()) {
+            ("atum:codex", "codex") => Some(ChatProvider::Codex),
+            ("atum:claude", "claude") => Some(ChatProvider::Claude),
+            _ => None,
+        };
+        if let Some(provider) = provider.filter(|_| applied) {
             if let (Some(session), Some((runtime, _))) =
                 (session_ref.as_ref(), self.lookup_runtime(ws_idx, pane_id))
             {
-                runtime.report_codex_rollout(session.value.clone(), rollout_path);
+                runtime.report_chat_session(provider, session.value.clone(), rollout_path);
             }
         }
         self.report_agent_resume(

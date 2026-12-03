@@ -4,6 +4,7 @@ use crate::codex_transcript::{ChatMessage, ChatRole, CodexChat};
 fn projected() -> ClientShellSnapshot {
     let mut projection = snapshot();
     projection.panes[0].codex_chat = Some(CodexChat {
+        provider: crate::codex_transcript::ChatProvider::Codex,
         binding: "session-a".into(),
         question: None,
         messages: (0..20)
@@ -178,6 +179,7 @@ fn present_question(state: &mut ClientShellState) {
                 row: Some(2),
             },
         ],
+        ..Default::default()
     });
     state.set_snapshot(Box::new(projection));
     let mut surface = full_surface(&state);
@@ -280,6 +282,133 @@ fn codex_question_native_click_requires_a_matching_visible_option() {
         } else {
             assert!(!outcome.requests.iter().any(|request| matches!(request,
                 ClientMessage::EndpointControl { kind, .. } if kind == crate::protocol::CODEX_CHAT_SUBMIT)));
+        }
+    }
+}
+
+#[test]
+fn claude_custom_answer_preserves_the_message_draft_and_checks_acknowledgements() {
+    let mut state = state();
+    key(&mut state, KeyCode::F(6));
+    state.handle_raw_events(vec![RawInputEvent::Paste("message draft".into())]);
+    present_question(&mut state);
+    let mut snapshot = state.snapshot.as_deref().unwrap().clone();
+    let chat = snapshot.panes[0].codex_chat.as_mut().unwrap();
+    chat.provider = crate::codex_transcript::ChatProvider::Claude;
+    chat.question.as_mut().unwrap().custom_option = Some(1);
+    state.set_snapshot(Box::new(snapshot));
+    let frame = frame_rows(&state.compose(106, 20).unwrap()).join("\n");
+    assert!(frame.contains("Claude Code Chat"));
+    assert_eq!(
+        state.desktop_chat_panels(106, 20)[0].provider.label(),
+        "Claude Code"
+    );
+    key(&mut state, KeyCode::Down);
+    assert!(key(&mut state, KeyCode::Enter).requests.is_empty());
+    assert!(key(&mut state, KeyCode::Enter).requests.is_empty());
+    state.handle_raw_events(vec![RawInputEvent::Paste("自定义回答".into())]);
+    let answer = answer_request(&key(&mut state, KeyCode::Enter));
+    assert_eq!(answer.option, 1);
+    assert_eq!(answer.custom_text.as_deref(), Some("自定义回答"));
+    let mut other = answer.clone();
+    other.custom_text = Some("前一次回答".into());
+    assert!(!state.codex_chat_answer_result("pane_1", "session-a", &other, None));
+    assert!(state.codex_chat_answer_result("pane_1", "session-a", &answer, None));
+    state.set_snapshot(Box::new(projected()));
+    let frame = frame_rows(&state.compose(106, 20).unwrap()).join("\n");
+    assert!(frame.contains("message draft"));
+}
+
+#[test]
+fn claude_multi_select_shows_native_checks_and_unlocks_the_next_action() {
+    let mut state = state();
+    present_question(&mut state);
+    let mut snapshot = state.snapshot.as_deref().unwrap().clone();
+    let chat = snapshot.panes[0].codex_chat.as_mut().unwrap();
+    chat.provider = crate::codex_transcript::ChatProvider::Claude;
+    let prompt = chat.question.as_mut().unwrap();
+    prompt.multi_select = true;
+    prompt.advance_option = Some(1);
+    prompt.options[1].label = "Next".into();
+    state.set_snapshot(Box::new(snapshot.clone()));
+    let frame = frame_rows(&state.compose(106, 20).unwrap()).join("\n");
+    assert!(frame.contains("☐ Graphite"));
+    key(&mut state, KeyCode::F(6));
+    let toggle = answer_request(&key(&mut state, KeyCode::Char(' ')));
+    assert_eq!(toggle.option, 0);
+    assert!(key(&mut state, KeyCode::Char(' ')).requests.is_empty());
+    let question = snapshot.panes[0]
+        .codex_chat
+        .as_mut()
+        .unwrap()
+        .question
+        .as_mut()
+        .unwrap();
+    question.checked = vec![0];
+    question.id = "call-1/theme/checked-0".into();
+    state.set_snapshot(Box::new(snapshot));
+    let frame = frame_rows(&state.compose(106, 20).unwrap()).join("\n");
+    assert!(frame.contains("☑ Graphite"));
+    assert!(frame.contains("2. Next"));
+    assert!(!state.codex_chat_answer_result("pane_1", "session-a", &toggle, None));
+    key(&mut state, KeyCode::Down);
+    let next = answer_request(&key(&mut state, KeyCode::Enter));
+    assert_eq!(next.option, 1);
+    assert_eq!(next.question_id, "call-1/theme/checked-0");
+}
+
+#[test]
+fn claude_native_rows_route_clicks_to_the_current_question() {
+    for (index, row) in [
+        (0, "❯ 1. [✔] Mobile"),
+        (1, "  2. [ ] Type something"),
+        (2, "     Submit"),
+    ] {
+        let mut state = state();
+        present_question(&mut state);
+        let mut projection = state.snapshot.as_deref().unwrap().clone();
+        let chat = projection.panes[0].codex_chat.as_mut().unwrap();
+        chat.provider = crate::codex_transcript::ChatProvider::Claude;
+        let question = chat.question.as_mut().unwrap();
+        question.multi_select = true;
+        question.checked = vec![0];
+        question.custom_option = Some(1);
+        question.advance_option = Some(2);
+        question.options = ["Mobile", "Type something", "Submit"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, label)| crate::codex_transcript::ChatOption {
+                label: label.into(),
+                description: String::new(),
+                row: Some(i as u16 + 1),
+            })
+            .collect();
+        state.set_snapshot(Box::new(projection));
+        let mut surface = full_surface(&state);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, surface.frame.width, surface.frame.height));
+        buffer.set_string(0, index as u16 + 1, row, Style::default());
+        surface.frame = FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[]);
+        state.set_pane_surface(surface);
+        state.compose(106, 20).unwrap();
+        let native = state.hits.panes[0].inner_rect;
+        let click = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: native.x + 3,
+            row: native.y + index as u16 + 1,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        if index == 1 {
+            assert!(click.requests.is_empty());
+            assert!(state.chat_input_active());
+            state.handle_raw_events(vec![RawInputEvent::Paste("Browser".into())]);
+            assert_eq!(
+                answer_request(&key(&mut state, KeyCode::Enter))
+                    .custom_text
+                    .as_deref(),
+                Some("Browser")
+            );
+        } else {
+            assert_eq!(answer_request(&click).option, index);
         }
     }
 }

@@ -17,6 +17,8 @@ pub(crate) const MAX_CHAT_INPUT: usize = 64 * 1024;
 pub(crate) struct CodexChatAnswer {
     pub question_id: String,
     pub option: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -50,17 +52,13 @@ pub(crate) fn codex_chat_submit(pane_id: String, binding: String, text: String) 
 pub(crate) fn codex_chat_answer(
     pane_id: String,
     binding: String,
-    question_id: String,
-    option: usize,
+    answer: CodexChatAnswer,
 ) -> ClientMessage {
     CodexChatSubmit {
         pane_id,
         binding,
         text: String::new(),
-        answer: Some(CodexChatAnswer {
-            question_id,
-            option,
-        }),
+        answer: Some(answer),
     }
     .to_message()
 }

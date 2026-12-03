@@ -1,6 +1,7 @@
-//! Validate the live Codex composer before sending a message from another input surface.
+//! Validate the live agent composer before sending a message from another input surface.
 use super::terminal::GhosttyPaneCore;
 use super::PaneRuntime;
+use crate::codex_transcript::ChatProvider;
 use crate::ghostty::{RenderState, RowCells, RowIterator};
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ impl QueuedInput {
 }
 
 impl PaneRuntime {
-    pub(crate) fn codex_composer_empty(&self) -> bool {
+    pub(crate) fn chat_composer_empty(&self, provider: ChatProvider) -> bool {
         let Ok(_output) = self.content_write_lock.lock() else {
             return false;
         };
@@ -50,8 +51,67 @@ impl PaneRuntime {
         {
             return false;
         }
-        empty_composer(render_state).unwrap_or(false)
+        match provider {
+            ChatProvider::Codex => empty_composer(render_state),
+            ChatProvider::Claude => empty_claude_composer(render_state),
+        }
+        .unwrap_or(false)
     }
+}
+
+// Claude draws its own cursor inside a one-line input box. Checking both rules
+// also rejects a multiline draft with an empty first line.
+fn empty_claude_composer(render: &RenderState) -> Option<bool> {
+    let rendered_cursor = render.cursor().ok()?;
+    let cursor = rendered_cursor.viewport?;
+    if cursor.x != 2 || cursor.y == 0 || cursor.wide_tail {
+        return Some(false);
+    }
+    let mut iterator = RowIterator::new().ok()?;
+    let mut storage = RowCells::new().ok()?;
+    let mut rows = render.populate_row_iterator(&mut iterator).ok()?;
+    let mut bytes = Vec::new();
+    let mut text = String::new();
+    for y in 0..=usize::from(cursor.y) + 1 {
+        if !rows.next() {
+            return None;
+        }
+        let prompt_y = usize::from(cursor.y);
+        if y + 1 < prompt_y {
+            continue;
+        }
+        let mut cells = rows.populate_cells(&mut storage).ok()?;
+        let mut col = 0;
+        let mut native_separator = false;
+        while cells.next() {
+            cells.grapheme_text_into(&mut bytes, &mut text).ok()?;
+            let valid = if y != prompt_y {
+                text == "─"
+            } else {
+                match col {
+                    0 => text == "❯",
+                    1 => {
+                        native_separator = text == "\u{a0}";
+                        text.trim().is_empty()
+                    }
+                    2 => {
+                        text.trim().is_empty()
+                            && (cells.style().ok()?.inverse
+                                || (native_separator && !rendered_cursor.visible))
+                    }
+                    _ => text.trim().is_empty(),
+                }
+            };
+            if !valid {
+                return Some(false);
+            }
+            col += 1;
+        }
+        if col < 3 {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 fn empty_composer(render: &RenderState) -> Option<bool> {
@@ -158,7 +218,30 @@ mod tests {
 
     fn occupied_screen(screen: &str, cursor: &str) -> bool {
         let ansi = format!("\x1b[?2004h{screen}{cursor}");
-        PaneRuntime::test_with_screen_bytes(60, 10, ansi.as_bytes()).codex_composer_empty()
+        PaneRuntime::test_with_screen_bytes(60, 10, ansi.as_bytes())
+            .chat_composer_empty(ChatProvider::Codex)
+    }
+
+    #[tokio::test]
+    async fn claude_chat_requires_empty_native_input_between_its_dividers() {
+        let rule = "─".repeat(32);
+        let cursor = "\x1b[7m \x1b[27m";
+        for (body, usable) in [
+            (format!("❯\u{a0}{cursor}"), true),
+            ("❯\u{a0} ".into(), true),
+            (format!("❯\u{a0}{cursor}draft"), false),
+            (format!("❯\u{a0}{cursor}\r\n  草稿"), false),
+            ("❯  ".to_owned(), false),
+            (format!("  ❯ {cursor}1. Yes"), false),
+        ] {
+            let frame = format!("\x1b[?2004h\x1b[?25l{rule}\r\n{body}\r\n{rule}\x1b[2;3H");
+            assert_eq!(
+                PaneRuntime::test_with_screen_bytes(32, 8, frame.as_bytes())
+                    .chat_composer_empty(ChatProvider::Claude),
+                usable,
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]

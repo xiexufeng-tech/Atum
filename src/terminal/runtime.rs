@@ -590,8 +590,15 @@ impl TerminalRuntime {
         self.0.foreground_cwd()
     }
 
-    pub(crate) fn codex_live_reply(&self, question: &str) -> Option<String> {
-        self.0.codex_live_reply(question)
+    pub(crate) fn chat_live_reply(
+        &self,
+        provider: crate::codex_transcript::ChatProvider,
+        question: &str,
+    ) -> Option<String> {
+        match provider {
+            crate::codex_transcript::ChatProvider::Claude => self.0.claude_live_reply(question),
+            crate::codex_transcript::ChatProvider::Codex => self.0.codex_live_reply(question),
+        }
     }
 
     pub(crate) fn codex_chat(
@@ -611,8 +618,11 @@ impl TerminalRuntime {
         self.0.answer_codex_question(binding, answer)
     }
 
-    pub(crate) fn codex_composer_empty(&self) -> bool {
-        self.0.codex_composer_empty()
+    pub(crate) fn chat_composer_empty(
+        &self,
+        provider: crate::codex_transcript::ChatProvider,
+    ) -> bool {
+        self.0.chat_composer_empty(provider)
     }
 
     pub(crate) fn codex_chat_active(&self) -> bool {
@@ -623,8 +633,13 @@ impl TerminalRuntime {
         self.0.codex_chat_binding_is_current(binding)
     }
 
-    pub(crate) fn report_codex_rollout(&self, id: String, path: Option<std::path::PathBuf>) {
-        self.0.report_codex_rollout(id, path)
+    pub(crate) fn report_chat_session(
+        &self,
+        provider: crate::codex_transcript::ChatProvider,
+        id: String,
+        path: Option<std::path::PathBuf>,
+    ) {
+        self.0.report_chat_session(provider, id, path)
     }
 
     pub fn child_pid(&self) -> Option<u32> {

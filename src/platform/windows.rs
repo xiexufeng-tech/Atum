@@ -2518,6 +2518,18 @@ fn process_creation_time(process: HANDLE) -> Option<u64> {
     Some((u64::from(creation_time.dwHighDateTime) << 32) | u64::from(creation_time.dwLowDateTime))
 }
 
+pub(crate) fn process_claude_config(pid: u32) -> Option<PathBuf> {
+    let process = ProcessHandle::open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+    let parameters = read_process_parameters(process.0)?;
+    let environment = read_process_environment(process.0, parameters.environment)?;
+    let get = |key| {
+        environment_variable_from_utf16(&environment, key)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    get("CLAUDE_CONFIG_DIR").or_else(|| Some(get("USERPROFILE")?.join(".claude")))
+}
+
 fn process_runtime_marker_from_handle(process: HANDLE) -> Option<Option<String>> {
     let parameters = read_process_parameters(process)?;
     let environment = read_process_environment(process, parameters.environment)?;

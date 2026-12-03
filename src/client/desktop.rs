@@ -26,6 +26,11 @@ enum Effect {
     Title(String),
     Theme(Option<bool>),
     AsciiInput(bool),
+    ChooseChatOption {
+        target: chat::Target,
+        question_id: String,
+        option: usize,
+    },
     ChatSubmitResult {
         endpoint_id: crate::client::endpoint::ClientEndpointId,
         result: crate::protocol::CodexChatResult,
@@ -109,6 +114,25 @@ impl Host {
     pub(super) fn command_keys(&self, active: bool) {
         self.command_keys
             .store(active, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn choose_chat_option(
+        &self,
+        endpoint_id: crate::client::endpoint::ClientEndpointId,
+        pane_id: String,
+        binding: String,
+        question_id: String,
+        option: usize,
+    ) {
+        let _ = self.effects.send(Effect::ChooseChatOption {
+            target: chat::Target {
+                endpoint_id,
+                pane_id,
+                binding,
+            },
+            question_id,
+            option,
+        });
     }
 
     pub(super) fn chat_submit_result(
