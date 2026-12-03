@@ -66,7 +66,7 @@ def cargo_notices(packages, destination):
 def main(artifacts, profile):
     name, bundle_id = {
         "release": ("Atum", "dev.atum.desktop"),
-        "debug": ("Atum Debug", "dev.atum.desktop.debug"),
+        "debug": ("Dtum", "dev.atum.desktop.debug"),
     }[profile]
     built = set()
     binary = None

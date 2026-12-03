@@ -19,6 +19,12 @@ use tokio::sync::mpsc;
 #[cfg(target_os = "macos")]
 gpui::actions!(atum, [Quit]);
 
+const APP_NAME: &str = if cfg!(all(target_os = "macos", debug_assertions)) {
+    "Dtum"
+} else {
+    "Atum"
+};
+
 const CELL_WIDTH: f32 = 9.;
 const CELL_HEIGHT: f32 = 20.;
 type Geometry = (u16, u16, u32, u32, bool);
@@ -174,8 +180,8 @@ pub(super) fn open() -> io::Result<()> {
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
             cx.set_menus(vec![gpui::Menu {
-                name: "Atum".into(),
-                items: vec![gpui::MenuItem::action("Quit Atum", Quit)],
+                name: APP_NAME.into(),
+                items: vec![gpui::MenuItem::action(format!("Quit {APP_NAME}"), Quit)],
             }]);
         }
         cx.on_window_closed(|cx| {
@@ -191,7 +197,7 @@ pub(super) fn open() -> io::Result<()> {
             ..Default::default()
         };
         match cx.open_window(options, |window, cx| {
-            window.set_window_title("Atum");
+            window.set_window_title(APP_NAME);
             cx.new(|cx| view::Desktop::new(window, cx))
         }) {
             Ok(_) => cx.activate(true),

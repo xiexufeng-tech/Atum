@@ -97,9 +97,11 @@ impl Desktop {
                             view.fixed_light = light;
                             view.sync_appearance(window, cx);
                         }
-                        Effect::Title(title) => {
-                            window.set_window_title(if title.is_empty() { "Atum" } else { &title })
-                        }
+                        Effect::Title(title) => window.set_window_title(if title.is_empty() {
+                            APP_NAME
+                        } else {
+                            &title
+                        }),
                         Effect::Clipboard(text) => {
                             cx.write_to_clipboard(ClipboardItem::new_string(text))
                         }

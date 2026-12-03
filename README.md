@@ -21,7 +21,7 @@ cargo run --locked --bin atum
 | 版本 | 打包命令 | 应用包 | Bundle ID |
 | --- | --- | --- | --- |
 | 正式版 | `./scripts/package-macos.sh` | `Atum.app` | `dev.atum.desktop` |
-| 调试版 | `./scripts/package-macos.sh debug` | `Atum Debug.app` | `dev.atum.desktop.debug` |
+| 调试版 | `./scripts/package-macos.sh debug` | `Dtum.app` | `dev.atum.desktop.debug` |
 
 应用内的命令行程序位于 `Atum.app/Contents/MacOS/atum`。若已将应用安装到“应用程序”，可以运行以下命令。
 
