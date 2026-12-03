@@ -1,5 +1,5 @@
 id = "agy"
-version = "2026.12.03.1"
+version = "2026.12.03.2"
 min_engine_version = 1
 updated_at = "2026-12-03T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
@@ -41,6 +41,15 @@ priority = 290
 region = "bottom_non_empty_lines(2)"
 visible_blocker = true
 contains = ["navigate", "esc skip"]
+
+[[rules]]
+id = "login_required"
+state = "blocked"
+priority = 290
+region = "bottom_non_empty_lines(8)"
+visible_blocker = true
+contains = ["select login method", "google oauth", "google cloud project"]
+regex = ['(?i)↑/↓ navigate\s*·\s*enter select\s*\z']
 
 [[rules]]
 id = "trust_prompt"

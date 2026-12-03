@@ -245,8 +245,9 @@ fn leaf(name: &'static str, arguments: Vec<clap::Arg>, about: &'static str) -> C
 
 pub(crate) fn command() -> Command {
     Command::new("agent")
-        .about("Control and inspect agent panes")
+        .about("Run background coding agents and control agent panes")
         .subcommand_required(true)
+        .subcommands(crate::cli::managed::commands())
         .subcommand(leaf("list", Vec::new(), "List agents"))
         .subcommand(leaf("get", TargetProjection::arguments(), "Show an agent"))
         .subcommand(leaf("focus", TargetProjection::arguments(), "Focus an agent"))

@@ -50,11 +50,16 @@ pub(super) struct ClientLog {
     pub(super) switches: u64,
     waiting_for_reset: bool,
     seen_start: bool,
+    thread_started: bool,
     mixed_writers: bool,
     path: Option<PathBuf>,
 }
 
 impl ClientLog {
+    pub(super) fn thread_started(&self) -> bool {
+        self.thread_started && !self.mixed_writers
+    }
+
     pub(super) fn new(resumed: Option<String>) -> Self {
         Self {
             resumed,
@@ -123,8 +128,14 @@ impl ClientLog {
                         // it could be claimed. Never bind from mixed writers.
                         self.mixed_writers |= self.seen_start;
                         self.seen_start = true;
+                        self.thread_started = false;
                         self.bound = None;
                         self.message_id = None;
+                    } else if row["kind"] == "app_event"
+                        && row["dir"] == "to_tui"
+                        && row["variant"] == "StartupThreadStarted"
+                    {
+                        self.thread_started = true;
                     } else if let Some(id) = row
                         .pointer("/payload/UserTurn/client_user_message_id")
                         .and_then(Value::as_str)
@@ -305,6 +316,30 @@ mod tests {
 
     const A: &str = "019abc00-afed-7100-0000-000000000001";
     const B: &str = "019abc00-afed-7100-0000-000000000002";
+
+    #[test]
+    fn codex_splash_precedes_startup_thread_and_login() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(EVENTS);
+        let mut writer = File::create(&path).unwrap();
+        let process = Process {
+            pid: 12,
+            started: 123,
+        };
+        let owned = [path];
+        let mut log = ClientLog::default();
+        writeln!(writer, "{}", json!({"dir":"meta","kind":"session_start"})).unwrap();
+        log.poll(root.path(), process, &owned);
+        assert!(!log.thread_started());
+        writeln!(
+            writer,
+            "{}",
+            json!({"dir":"to_tui","kind":"app_event","variant":"StartupThreadStarted"})
+        )
+        .unwrap();
+        log.poll(root.path(), process, &owned);
+        assert!(log.thread_started());
+    }
 
     #[test]
     fn binds_detached_daemon_to_the_tui_client_id_and_detects_pending_switches() {

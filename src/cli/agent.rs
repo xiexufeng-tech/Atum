@@ -22,6 +22,13 @@ pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
     use super::projection::ParseError;
     use bindings::Operation;
 
+    if args
+        .first()
+        .is_some_and(|name| super::managed::is_command(name))
+    {
+        return super::managed::dispatch(args);
+    }
+
     // `explain` and `wait` historically treat a bare `help` operand after the target as help.
     let help_args;
     let args = match args.first().map(String::as_str) {

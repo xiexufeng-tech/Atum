@@ -29,12 +29,15 @@ pub(super) fn transcript_matches(path: &Path, id: &str) -> bool {
 struct Conversation {
     messages: Vec<ChatMessage>,
     active: bool,
+    record_number: u64,
+    last_reply: Option<crate::api::schema::AgentCompletedReply>,
     questions: Vec<ChatQuestion>,
     question_result_step: Option<u64>,
 }
 
 impl Conversation {
     fn event(&mut self, record: &Value, directory: &Path, cwd: Option<&Path>) -> bool {
+        self.record_number += 1;
         let content = record["content"].as_str().unwrap_or_default();
         let (role, mut text) = match (record["source"].as_str(), record["type"].as_str()) {
             (Some("USER_EXPLICIT"), Some("USER_INPUT")) => {
@@ -64,6 +67,16 @@ impl Conversation {
                 self.active = record["tool_calls"]
                     .as_array()
                     .is_some_and(|calls| !calls.is_empty());
+                if !self.active && record["status"] == "DONE" && !content.trim().is_empty() {
+                    let id = record["step_index"]
+                        .as_u64()
+                        .map(|step| format!("step-{step}"))
+                        .unwrap_or_else(|| format!("record-{}", self.record_number));
+                    self.last_reply = Some(crate::api::schema::AgentCompletedReply {
+                        id,
+                        text: content.to_owned(),
+                    });
+                }
                 (ChatRole::Assistant, content.to_owned())
             }
             (Some("SYSTEM"), Some("ERROR_MESSAGE")) => {
@@ -367,6 +380,11 @@ pub(super) async fn follow(
             let rebound = live.chat.binding != binding;
             live.chat.binding = binding;
             live.agy_source = Some(source.clone());
+            live.update_reply(
+                source.id.as_deref(),
+                reader.conversation.last_reply.as_ref(),
+                pending,
+            );
             live.ready = !pending && source.presence.len() <= 1;
             let preview = if reader.conversation.active {
                 TurnPreview::StatusOnly
@@ -448,7 +466,13 @@ mod tests {
             None,
         );
         assert!(!conversation.active);
-        assert_eq!(conversation.messages.len(), 2);
+        let reply = conversation.last_reply.clone().unwrap();
+        assert_eq!(reply.text, "Visible reply");
+        let mut streaming = row("MODEL", "PLANNER_RESPONSE", "partial");
+        streaming["status"] = json!("RUNNING");
+        conversation.event(&streaming, &dir, None);
+        assert_eq!(conversation.last_reply.unwrap(), reply);
+        assert_eq!(conversation.messages.len(), 3);
         assert_eq!(conversation.messages[1].role, ChatRole::Assistant);
         assert_eq!(conversation.messages[1].text, "Visible reply");
     }
@@ -462,6 +486,7 @@ mod tests {
         conversation.event(&error, dir, None);
         conversation.event(&error, dir, None);
         assert!(!conversation.active);
+        assert!(conversation.last_reply.is_none());
         assert_eq!(conversation.messages.len(), 2);
         assert_eq!(conversation.messages[1].role, ChatRole::Activity);
         assert_eq!(

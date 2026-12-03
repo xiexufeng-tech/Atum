@@ -295,7 +295,8 @@ fn validate_machine_command(args: &[String]) -> Result<(), String> {
     let supported = match command {
         "workspace" | "worktree" | "tab" | "pane" | "notification" => true,
         "agent" => {
-            subcommand != "attach"
+            !super::managed::is_command(subcommand)
+                && subcommand != "attach"
                 && !(subcommand == "explain"
                     && args[3..]
                         .iter()

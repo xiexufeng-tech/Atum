@@ -97,6 +97,14 @@ pub enum ResponseResult {
     AgentInfo {
         agent: AgentInfo,
     },
+    AgentInspection {
+        agent: AgentInfo,
+        composer_ready: bool,
+        cli_session_id: Option<String>,
+        last_reply: Option<super::agents::AgentCompletedReply>,
+        blocked_reason: Option<String>,
+        busy: bool,
+    },
     AgentStarted {
         agent: AgentInfo,
         argv: Vec<String>,

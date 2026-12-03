@@ -637,6 +637,10 @@ impl TerminalRuntime {
         self.0.chat_composer_empty(provider)
     }
 
+    pub(crate) fn agent_inspection(&self) -> Option<crate::codex_transcript::Inspection> {
+        self.0.agent_inspection()
+    }
+
     pub(crate) fn chat_submitted(&self, binding: &str) {
         self.0.chat_submitted(binding);
     }

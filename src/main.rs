@@ -526,6 +526,12 @@ fn main() -> io::Result<()> {
     if let Some(outcome) = cli::maybe_run_machine(&raw_args) {
         return finish_cli(outcome);
     }
+    // Managed sessions address their own daemon. Keep message text out of
+    // the desktop launcher's global --session and --remote argument handling.
+    if matches!(&raw_args[1..], [group, name, ..] if group == "agent" && cli::managed::is_command(name))
+    {
+        return finish_cli(cli::maybe_run(&raw_args));
+    }
     let args = match session::configure_from_args(&raw_args) {
         Ok(args) => args,
         Err(err) => {
@@ -648,6 +654,10 @@ fn main() -> io::Result<()> {
         println!("Common commands:");
         for (command, description) in [
             ("atum", "Launch or attach to the persistent session"),
+            (
+                "atum agent run --agent <AGENT>",
+                "Start a background coding session without a window",
+            ),
             (
                 "atum status [server|client]",
                 "Show local client and running server status",

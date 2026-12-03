@@ -7,6 +7,9 @@ pub fn run_server() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let handoff_import = args.get(2).map(String::as_str) == Some("--handoff-import");
     let process_context = crate::platform::prepare_server_process(handoff_import);
+    let server_stop = crate::server::shutdown::ServerStop::default();
+    let managed_daemon = crate::session::managed::DaemonLease::acquire(&server_stop)?;
+    let managed = managed_daemon.is_some();
     init_logging();
     if let Some(warning) = launcher_warning {
         warn!("{warning}");
@@ -38,8 +41,6 @@ pub fn run_server() -> io::Result<()> {
     }
     let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let event_hub = api::EventHub::default();
-    let server_stop = crate::server::shutdown::ServerStop::default();
-
     // Start the JSON API socket server.
     let _api_server = match api::start_server_with_stop_control(
         api_tx.clone(),
@@ -62,14 +63,26 @@ pub fn run_server() -> io::Result<()> {
 
     let result = rt.block_on(async {
         // Create the App (with AppState, event channels, etc.).
+        let policy = if managed {
+            app::AppPolicy {
+                restore_session: false,
+                persist_session: false,
+                persist_plugin_registry: false,
+                background_updates: false,
+            }
+        } else {
+            app::AppPolicy::PRODUCTION
+        };
         let mut app = app::App::try_new(
             &loaded_config.config,
-            app::AppPolicy::PRODUCTION,
+            policy,
             config::config_diagnostic_summary(&loaded_config.diagnostics),
             api_rx,
             event_hub,
         )?;
-        seed_startup_workspace_if_empty(&mut app);
+        if !managed {
+            seed_startup_workspace_if_empty(&mut app);
+        }
 
         // Create the headless server.
         let mut server = match HeadlessServer::new(
@@ -94,7 +107,9 @@ pub fn run_server() -> io::Result<()> {
             "atum server started"
         );
         print_ready_message(&api::socket_path(), &client_socket_path());
-        server.app.run_plugin_startup_hooks();
+        if !managed {
+            server.app.run_plugin_startup_hooks();
+        }
 
         server.run().await
     });

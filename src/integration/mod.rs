@@ -21,7 +21,7 @@ pub(crate) use env::{
     ATUM_WORKSPACE_ID_ENV_VAR,
 };
 pub(crate) use registry::{
-    experimental_letta_integration_status, installed_integration_statuses,
+    command_available, experimental_letta_integration_status, installed_integration_statuses,
     integration_recommendations, integration_target_label, print_outdated_update_notice,
 };
 pub(crate) use types::{

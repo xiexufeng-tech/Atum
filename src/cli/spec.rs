@@ -627,7 +627,7 @@ mod tests {
             .any(|subcommand| subcommand.get_name() == "wait"));
         assert!(agent
             .get_subcommands()
-            .all(|subcommand| subcommand.get_name() != "send"));
+            .any(|subcommand| subcommand.get_name() == "send"));
 
         let pane = command_path(&cmd, &["pane"]);
         assert!(pane

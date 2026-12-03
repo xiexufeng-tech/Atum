@@ -8,6 +8,8 @@ use interprocess::local_socket::traits::Stream as _;
 
 use crate::ipc::LocalStream;
 
+pub(crate) mod managed;
+
 pub const SESSION_ENV_VAR: &str = "ATUM_SESSION";
 pub const DEFAULT_SESSION_NAME: &str = "default";
 
@@ -161,6 +163,12 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn data_dir_for(name: Option<&str>) -> PathBuf {
+    if let Some(name) = name {
+        if std::env::var(managed::SESSION_ENV_VAR).as_deref() == Ok(name) && managed::valid_id(name)
+        {
+            return managed::sessions_dir().join(name);
+        }
+    }
     let config_dir = crate::config::config_dir();
     match name {
         Some(name) => config_dir.join("sessions").join(name),
@@ -266,7 +274,7 @@ fn stop_session_with_timeout(name: Option<&str>, timeout: Duration) -> Result<Se
     Ok(session_info(name))
 }
 
-fn stop_socket_with_timeout(
+pub(crate) fn stop_socket_with_timeout(
     socket_path: PathBuf,
     stopped_socket_paths: Vec<PathBuf>,
     timeout: Duration,

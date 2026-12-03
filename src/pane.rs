@@ -3941,6 +3941,10 @@ impl PaneRuntime {
         Some((chat, preview))
     }
 
+    pub(crate) fn agent_inspection(&self) -> Option<crate::codex_transcript::Inspection> {
+        self.codex_chat.inspection(self.child_pid()?)
+    }
+
     pub(crate) fn chat_submitted(&self, binding: &str) {
         self.codex_chat.submitted(binding);
     }

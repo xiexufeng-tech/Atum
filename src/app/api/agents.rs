@@ -52,6 +52,39 @@ impl App {
         encode_success(id, ResponseResult::AgentInfo { agent })
     }
 
+    pub(super) fn handle_agent_inspect(&mut self, id: String, target: AgentTarget) -> String {
+        self.reconcile_managed_agent_target(&target.target);
+        let resolved = match self.resolve_agent_target(&target.target) {
+            Ok(resolved) => resolved,
+            Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
+        };
+        let Some(agent) = self.agent_info(resolved.ws_idx, resolved.pane_id) else {
+            return agent_not_found(id, &target.target);
+        };
+        let Some(runtime) = self.lookup_runtime_sender(resolved.ws_idx, resolved.pane_id) else {
+            return agent_not_found(id, &target.target);
+        };
+        let terminal = &self.state.terminals[agent.terminal_id.as_str()];
+        let (native, busy, blocked_reason) = inspect_agent(terminal, runtime, &agent);
+        let composer_ready = !busy
+            && blocked_reason.is_none()
+            && terminal.effective_known_agent().is_some_and(|kind| {
+                super::super::agents::runtime_hosts_agent(runtime, kind)
+                    && has_ready_composer(runtime, kind, &native)
+            });
+        encode_success(
+            id,
+            ResponseResult::AgentInspection {
+                agent,
+                composer_ready,
+                cli_session_id: native.session_id,
+                last_reply: native.last_reply,
+                blocked_reason,
+                busy,
+            },
+        )
+    }
+
     pub(super) fn handle_agent_focus(&mut self, id: String, target: AgentTarget) -> String {
         let agent = match self.focus_agent_target(&target.target) {
             Ok(agent) => agent,
@@ -84,10 +117,21 @@ impl App {
         request: crate::api::schema::Request,
         respond_to: std::sync::mpsc::Sender<String>,
     ) -> bool {
-        let crate::api::schema::Method::AgentPrompt(params) = request.method else {
-            return false;
+        use crate::api::schema::Method;
+        let (params, idle_only) = match request.method {
+            Method::AgentPrompt(params) => (params, false),
+            Method::AgentPromptIdle(params) => (params, true),
+            _ => return false,
         };
-        let validated = match self.validate_agent_prompt(request.id, &params) {
+        if idle_only && params.wait.is_some() {
+            let _ = respond_to.send(encode_error(
+                request.id,
+                "invalid_request",
+                "agent.prompt_idle does not accept wait",
+            ));
+            return true;
+        }
+        let validated = match self.validate_agent_prompt(request.id, &params, idle_only) {
             Ok(validated) => validated,
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -101,12 +145,22 @@ impl App {
             crate::api::schema::AgentInfo,
             std::sync::mpsc::Receiver<std::io::Result<()>>,
         )>();
+        let failed = validated
+            .pending
+            .as_ref()
+            .map(|pending| pending.failed.clone());
         let waiter_respond_to = respond_to.clone();
         let spawned = crate::thread_spawn::spawn_named("atum-agent-prompt", move || {
             let Ok((id, agent, completion)) = handoff_rx.recv() else {
                 return;
             };
-            let response = match completion.recv() {
+            let completion = completion.recv();
+            if !matches!(completion, Ok(Ok(()))) {
+                if let Some(failed) = failed {
+                    failed.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let response = match completion {
                 Ok(Ok(())) => encode_success(id, ResponseResult::AgentPrompted { agent }),
                 Ok(Err(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
                     encode_error(id, "timeout", err.to_string())
@@ -141,6 +195,7 @@ impl App {
         &self,
         id: String,
         params: &AgentPromptParams,
+        idle_only: bool,
     ) -> Result<ValidatedAgentPrompt, String> {
         if params.text.is_empty() {
             return Err(encode_error(
@@ -197,7 +252,39 @@ impl App {
         let Some(agent) = self.agent_info(resolved.ws_idx, resolved.pane_id) else {
             return Err(agent_not_found(id, &params.target));
         };
+        let pending = if idle_only {
+            let (native, busy, blocked_reason) = inspect_agent(terminal, runtime, &agent);
+            if let Some(reason) = blocked_reason {
+                return Err(encode_error(id, "agent_blocked", reason));
+            }
+            if busy {
+                return Err(encode_error(
+                    id,
+                    "agent_busy",
+                    "agent already has a pending turn",
+                ));
+            }
+            use crate::api::schema::AgentStatus;
+            let ready = match agent.agent_status {
+                AgentStatus::Idle | AgentStatus::Done => true,
+                AgentStatus::Unknown => {
+                    expected_agent == crate::detect::Agent::Codex && agent.interactive_ready
+                }
+                AgentStatus::Working | AgentStatus::Blocked => false,
+            };
+            if !ready || !has_ready_composer(runtime, expected_agent, &native) {
+                return Err(agent_not_ready(id, &params.target));
+            }
+            Some(crate::terminal::state::PendingPrompt {
+                state_seq: agent.state_change_seq,
+                reply_id: native.last_reply.map(|reply| reply.id),
+                failed: Default::default(),
+            })
+        } else {
+            None
+        };
         Ok(ValidatedAgentPrompt {
+            pending,
             id,
             ws_idx: resolved.ws_idx,
             pane_id: resolved.pane_id,
@@ -219,6 +306,7 @@ impl App {
         String,
     > {
         let ValidatedAgentPrompt {
+            pending,
             id,
             ws_idx,
             pane_id,
@@ -265,6 +353,13 @@ impl App {
                 submit_deadline,
             )
             .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err.to_string()))?;
+        if let Some(pending) = pending {
+            self.state
+                .terminals
+                .get_mut(agent.terminal_id.as_str())
+                .unwrap()
+                .pending_prompt = Some(pending);
+        }
         Ok((id, agent, completion))
     }
 
@@ -426,7 +521,104 @@ impl App {
     }
 }
 
+fn has_ready_composer(
+    runtime: &crate::terminal::TerminalRuntime,
+    kind: crate::detect::Agent,
+    native: &crate::codex_transcript::Inspection,
+) -> bool {
+    use crate::codex_transcript::ChatProvider;
+    use crate::detect::Agent;
+    let provider = match kind {
+        // Codex paints an editable-looking composer on its splash screen,
+        // before authentication and before a thread can receive any input.
+        Agent::Codex
+            if !native.codex_thread_started
+                && native.session_id.is_none()
+                && !codex_thread_footer(&runtime.detection_text()) =>
+        {
+            return false
+        }
+        Agent::Codex => ChatProvider::Codex,
+        Agent::Claude => ChatProvider::Claude,
+        Agent::Antigravity => ChatProvider::Antigravity,
+        _ => return false,
+    };
+    runtime.chat_composer_empty(provider)
+}
+
+// On platforms without a native recording, the thread's navigation footer
+// distinguishes the initialized UI from the splash with only "? for shortcuts".
+fn codex_thread_footer(screen: &str) -> bool {
+    screen
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| {
+            let line = line.trim();
+            line.starts_with("← for agents") && line.contains("? for shortcuts")
+        })
+}
+
+fn inspect_agent(
+    terminal: &crate::terminal::TerminalState,
+    runtime: &crate::terminal::TerminalRuntime,
+    agent: &crate::api::schema::AgentInfo,
+) -> (crate::codex_transcript::Inspection, bool, Option<String>) {
+    use crate::api::schema::AgentStatus;
+    let native = runtime.agent_inspection().unwrap_or_default();
+    let detection = terminal.effective_known_agent().map(|kind| {
+        crate::detect::manifest::explain_with_input(
+            kind,
+            crate::detect::manifest::DetectionInput {
+                screen: &runtime.detection_text(),
+                osc_title: &runtime.agent_osc_title(),
+                osc_progress: &runtime.agent_osc_progress(),
+            },
+        )
+    });
+    let blocked = native
+        .question
+        .clone()
+        .or_else(|| {
+            detection
+                .as_ref()
+                .filter(|d| {
+                    d.state == crate::detect::AgentState::Blocked
+                        && (d.visible_blocker || agent.agent_status == AgentStatus::Blocked)
+                })
+                .and_then(|d| d.matched_rule.as_ref())
+                .map(|rule| rule.id.clone())
+        })
+        .or_else(|| {
+            (agent.agent_status == AgentStatus::Blocked).then(|| {
+                agent
+                    .state_labels
+                    .get("blocked")
+                    .cloned()
+                    .unwrap_or_else(|| "interactive_input_required".into())
+            })
+        });
+    let pending = terminal.pending_prompt.as_ref().is_some_and(|pending| {
+        !pending.failed.load(std::sync::atomic::Ordering::Acquire)
+            && agent
+                .completion_seq
+                .is_none_or(|completed| completed <= pending.state_seq)
+            && !native
+                .last_reply
+                .as_ref()
+                .is_some_and(|reply| Some(&reply.id) != pending.reply_id.as_ref())
+    });
+    let busy = agent.agent_status == AgentStatus::Working
+        || native.busy
+        || pending
+        || detection
+            .as_ref()
+            .is_some_and(|d| d.visible_working && d.state == crate::detect::AgentState::Working);
+    (native, busy, blocked)
+}
+
 struct ValidatedAgentPrompt {
+    pending: Option<crate::terminal::state::PendingPrompt>,
     id: String,
     ws_idx: usize,
     pane_id: crate::layout::PaneId,
@@ -453,6 +645,13 @@ fn agent_not_found(id: String, target: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_splash_footer_does_not_accept_input() {
+        let splash = ">_ OpenAI Codex (v0.172.0)\n› Ask Codex to do anything\n? for shortcuts";
+        assert!(!codex_thread_footer(splash));
+        assert!(codex_thread_footer("› Ask Codex to do anything\nlocal-model default · /project\n← for agents · ? for shortcuts"));
+    }
     use crate::{
         api::schema::{AgentStatus, SuccessResponse},
         app::Mode,
@@ -498,6 +697,59 @@ mod tests {
         start_deferred_agent_prompt(app, id, params)
             .recv_timeout(Duration::from_secs(1))
             .expect("agent prompt responds after submission")
+    }
+
+    #[tokio::test]
+    async fn guarded_prompt_reserves_the_turn_before_state_detection() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
+        let screen = "\x1b[?2004h\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\r\n\r\n  ? for shortcuts\x1b[1;3H";
+        let (runtime, _rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80,
+                24,
+                0,
+                screen.as_bytes(),
+                8,
+            );
+        app.state.insert_test_runtime(pane_id, runtime);
+        let submit = |app: &mut App| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.handle_deferred_agent_api_request(
+                crate::api::schema::Request {
+                    id: "guarded".into(),
+                    method: crate::api::schema::Method::AgentPromptIdle(AgentPromptParams {
+                        target: "reviewer".into(),
+                        text: "hello".into(),
+                        wait: None,
+                    }),
+                },
+                tx,
+            );
+            rx
+        };
+        let first = submit(&mut app);
+        let second: serde_json::Value =
+            serde_json::from_str(&submit(&mut app).recv().unwrap()).unwrap();
+        assert_eq!(second["error"]["code"], "agent_busy");
+        let result: serde_json::Value = serde_json::from_str(&first.recv().unwrap()).unwrap();
+        assert_eq!(result["result"]["type"], "agent_prompted");
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.last_agent_completion_seq = Some(1);
+        let inspection = app.handle_agent_inspect(
+            "inspect".into(),
+            AgentTarget {
+                target: "reviewer".into(),
+            },
+        );
+        let result: serde_json::Value = serde_json::from_str(&inspection).unwrap();
+        assert_eq!(result["result"]["busy"], false);
     }
 
     #[cfg(windows)]

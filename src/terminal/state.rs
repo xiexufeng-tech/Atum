@@ -121,12 +121,20 @@ struct RecentAgentProcessExit {
     observed_at: Instant,
 }
 
+/// Retain a guarded submission until the provider acknowledges its turn.
+pub(crate) struct PendingPrompt {
+    pub state_seq: u64,
+    pub reply_id: Option<String>,
+    pub failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Pure state for a server-owned terminal.
 ///
 /// During the migration this is still one-to-one with a pane-backed PTY, but
 /// pane/view state no longer owns terminal identity, cwd, labels, or agent
 /// metadata.
 pub struct TerminalState {
+    pub(crate) pending_prompt: Option<PendingPrompt>,
     pub id: TerminalId,
     pub cwd: PathBuf,
     pub detected_agent: Option<Agent>,
@@ -169,6 +177,7 @@ impl TerminalState {
         Self {
             id,
             cwd,
+            pending_prompt: None,
             detected_agent: None,
             fallback_state: AgentState::Unknown,
             fallback_visible_blocker: false,
@@ -2149,6 +2158,7 @@ impl TerminalState {
             agent_label: crate::detect::agent_label(kind).to_string(),
             session_ref: None,
         });
+        self.pending_prompt = None;
         self.managed_agent = Some(ManagedAgent {
             kind,
             phase: ManagedAgentPhase::Pending {
@@ -2325,6 +2335,7 @@ impl TerminalState {
     }
 
     pub fn clear_agent_runtime_identity_after_respawn(&mut self) {
+        self.pending_prompt = None;
         self.detected_agent = None;
         self.fallback_state = AgentState::Unknown;
         self.fallback_visible_blocker = false;

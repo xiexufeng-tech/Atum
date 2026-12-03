@@ -349,7 +349,7 @@ fn subcommand_help_explains_automation_semantics_without_a_server() {
 }
 
 #[test]
-fn removed_wait_and_agent_send_commands_are_rejected() {
+fn removed_top_level_wait_command_is_rejected() {
     let wait = Command::new(env!("CARGO_BIN_EXE_atum"))
         .args(["wait", "output", "w1:p1", "--match", "ready"])
         .output()
@@ -361,15 +361,6 @@ fn removed_wait_and_agent_send_commands_are_rejected() {
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&help.stdout).contains("atum wait <subcommand>"));
-
-    let send = Command::new(env!("CARGO_BIN_EXE_atum"))
-        .args(["agent", "send", "reviewer", "hello"])
-        .output()
-        .unwrap();
-    assert_eq!(send.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&send.stderr);
-    assert!(stderr.contains("unrecognized subcommand 'send'"));
-    assert!(!stderr.contains("atum agent send <"));
 }
 
 #[test]

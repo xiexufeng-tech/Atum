@@ -55,6 +55,28 @@ atum plugin --help
 atum api schema --json
 ```
 
+## 从命令行运行后台 Agent
+
+`atum agent run` 可以在指定目录启动 Codex、Claude Code 或 agy。Agent 就绪后，命令输出一行 JSON 并退出。关闭调用它的终端后，会话继续运行。整个过程无需打开 Atum 窗口或选择窗格。
+
+```sh
+atum agent run --agent agy --cwd ./project
+atum agent run --agent claude --cwd ./project --model sonnet "检查当前改动"
+```
+
+成功回执包含 `ok: true` 和 `session_id`。拿到 Agent 原生会话 ID 后，回执也包含 `agent_session_id`。后续命令使用 Atum 的 `session_id`。以下示例用 `jq` 保存该 ID。
+
+```sh
+id=$(atum agent run --agent codex --cwd . | jq -er '.session_id')
+atum agent send "$id" "解释这个项目的入口"
+atum agent status "$id"
+atum agent stop "$id"
+```
+
+`send` 在消息提交后返回。`status` 返回 `state` 和 `last_reply`。处理消息时状态为 `working`，需要人工处理时为 `blocked`。第一条完整回复到达前，`last_reply` 为 `null`。运行或发送失败时，命令输出包含 `error.code` 和 `error.message` 的 JSON，并返回非零退出码。收到 `busy` 时，等待当前任务完成后再发送。
+
+省略 `--cwd` 时使用当前目录。省略 `--model` 时使用 Agent 自身的配置。正式版和调试版分别管理各自的会话。
+
 ## 智能体双栏会话
 
 在 Atum 窗格中运行 `codex`、`claude` 或 `agy`（Antigravity CLI）。左侧终端保留智能体的原生界面。右侧 Chat 显示这个会话的用户消息和智能体回复。退出智能体后，终端恢复原宽度。桌面和 `atum --terminal` 都支持双栏。

@@ -695,6 +695,25 @@ fn antigravity_onboarding_is_blocked_only_while_its_controls_are_visible() {
 }
 
 #[test]
+fn managed_agent_login_and_setup_dialogs_require_visible_controls() {
+    with_manifest_dirs("managed-onboarding", || {
+        for (agent, rule, screen) in [
+            (Agent::Codex, "login_required", "1. Sign in with ChatGPT\n2. Sign in with Device Code\nPress enter to continue"),
+            (Agent::Claude, "onboarding_theme", "To change this later, run /theme\nDark mode\nLight mode\nSyntax theme: Monokai Extended (ctrl+t to disable)"),
+            (Agent::Claude, "trust_directory", "Accessing workspace:\nYes, I trust this folder\nEnter to confirm · Esc to cancel"),
+            (Agent::Claude, "login_required", "Select login method:\n❯ 1. Claude account with subscription\n2. Anthropic Console account\n3. 3rd-party platform · Bedrock, Microsoft Foundry, Google Vertex AI"),
+            (Agent::Antigravity, "login_required", "Select login method:\n> 1. Google OAuth\n2. Use a Google Cloud project\n↑/↓ Navigate · enter Select"),
+        ] {
+            let result = explain(agent, screen);
+            assert_eq!(result.state, AgentState::Blocked);
+            assert_eq!(result.matched_rule.unwrap().id, rule);
+            let prompt = format!("{screen}\n──────────\n❯\n──────────\n? for shortcuts");
+            assert_ne!(explain(agent, &prompt).matched_rule.map(|rule| rule.id).as_deref(), Some(rule));
+        }
+    });
+}
+
+#[test]
 fn all_bundled_manifests_parse_and_validate() {
     for agent in Agent::SCREEN_MANIFEST_AGENTS {
         assert!(

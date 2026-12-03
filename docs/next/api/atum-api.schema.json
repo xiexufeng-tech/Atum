@@ -5276,6 +5276,22 @@
         {
           "properties": {
             "method": {
+              "const": "agent.inspect",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "agent.read",
               "type": "string"
             },
@@ -5405,6 +5421,22 @@
           "properties": {
             "method": {
               "const": "agent.prompt",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentPromptParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.prompt_idle",
               "type": "string"
             },
             "params": {
@@ -6540,6 +6572,22 @@
     },
     "success_response": {
       "$defs": {
+        "AgentCompletedReply": {
+          "properties": {
+            "id": {
+              "description": "Stable within its native session, including when consecutive replies have identical text.",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "text"
+          ],
+          "type": "object"
+        },
         "AgentInfo": {
           "properties": {
             "agent": {
@@ -9450,6 +9498,52 @@
               "required": [
                 "type",
                 "agent"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "agent": {
+                  "$ref": "#/schemas/success_response/$defs/AgentInfo"
+                },
+                "blocked_reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "busy": {
+                  "type": "boolean"
+                },
+                "cli_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "composer_ready": {
+                  "type": "boolean"
+                },
+                "last_reply": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/AgentCompletedReply"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "const": "agent_inspection",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agent",
+                "composer_ready",
+                "busy"
               ],
               "type": "object"
             },

@@ -87,6 +87,9 @@ pub(super) struct Reader {
     turn_active: bool,
     current_user_confirmed: bool,
     plain_turn: bool,
+    pub(super) last_reply: Option<crate::api::schema::AgentCompletedReply>,
+    final_text: Option<String>,
+    record_number: u64,
     pub(super) messages: Vec<ChatMessage>,
     pub(super) questions: Vec<ChatQuestion>,
     question_call: Option<String>,
@@ -135,6 +138,9 @@ impl Reader {
         self.tail = super::Jsonl::default();
         self.last_format = None;
         self.last_image_call = None;
+        self.last_reply = None;
+        self.final_text = None;
+        self.record_number = 0;
         self.messages.clear();
         self.clear_questions();
         self.turn_active = false;
@@ -273,6 +279,7 @@ impl Reader {
         if payload["thread_id"].as_str().is_some_and(|v| v != id) {
             return false;
         }
+        self.record_number += 1;
         let mut changed = self.question_event(record);
         // Once a tool or reasoning item enters this turn, its terminal output
         // must never be mistaken for a plain assistant reply.
@@ -299,13 +306,32 @@ impl Reader {
         if record["type"] == "event_msg" {
             match payload["type"].as_str() {
                 Some("task_started" | "turn_started") => {
+                    self.final_text = None;
                     self.current_user_confirmed = false;
                     self.last_format = None;
                     self.last_image_call = None;
                     self.plain_turn = true;
                     return !std::mem::replace(&mut self.turn_active, true) || changed;
                 }
-                Some("task_complete" | "turn_complete" | "turn_aborted") => {
+                Some("task_complete" | "turn_complete") => {
+                    let text = payload["last_agent_message"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| self.final_text.take());
+                    self.final_text = None;
+                    if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+                        let key = payload["turn_id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("record-{}", self.record_number));
+                        self.last_reply =
+                            Some(crate::api::schema::AgentCompletedReply { id: key, text });
+                        changed = true;
+                    }
+                    return std::mem::take(&mut self.turn_active) || changed;
+                }
+                Some("turn_aborted") => {
+                    self.final_text = None;
                     return std::mem::take(&mut self.turn_active) || changed;
                 }
                 _ => {}
@@ -313,6 +339,10 @@ impl Reader {
             if payload["type"] == "thread_rolled_back" {
                 self.turn_active = false;
                 let count = payload["num_turns"].as_u64().unwrap_or(0);
+                if count > 0 {
+                    self.final_text = None;
+                    self.last_reply = None;
+                }
                 for _ in 0..count {
                     let Some(index) = self.messages.iter().rposition(|m| m.role == ChatRole::User)
                     else {
@@ -341,6 +371,12 @@ impl Reader {
             return changed;
         };
         if msg.role == ChatRole::Assistant {
+            if !msg.text.is_empty()
+                && (payload["phase"] == "final_answer"
+                    || payload["item"]["phase"] == "final_answer")
+            {
+                self.final_text = Some(msg.text.clone());
+            }
             paths.markdown(&mut msg.text, &mut msg.images);
         }
         if msg.text.trim().is_empty() && msg.images.is_empty() {
@@ -597,6 +633,34 @@ mod tests {
 
     const FIRST: &str = "019abc00-afed-7100-0000-000000000001";
     const OTHER: &str = "019abc00-afed-7100-0000-000000000002";
+
+    #[test]
+    fn completed_reply_preserves_full_text_and_distinguishes_identical_turns() {
+        let mut reader = Reader::default();
+        let text = "验".repeat(MAX_TEXT);
+        for turn in ["turn-one", "turn-two"] {
+            for payload in [
+                json!({"type":"task_started"}),
+                json!({"type":"agent_message","phase":"commentary","message":"Working"}),
+                json!({"type":"agent_reasoning","text":"private"}),
+                json!({"type":"task_complete","turn_id":turn,"last_agent_message":text}),
+            ] {
+                reader.event(FIRST, &json!({"type":"event_msg","payload":payload}));
+            }
+            let reply = reader.last_reply.as_ref().unwrap();
+            assert_eq!(reply.id, turn);
+            assert_eq!(reply.text, text);
+        }
+        for payload in [
+            json!({"type":"task_started"}),
+            json!({"type":"agent_message","phase":"final_answer","message":"incomplete"}),
+            json!({"type":"turn_aborted"}),
+            json!({"type":"task_complete"}),
+        ] {
+            reader.event(FIRST, &json!({"type":"event_msg","payload":payload}));
+        }
+        assert_eq!(reader.last_reply.unwrap().id, "turn-two");
+    }
 
     #[test]
     fn merges_user_image_representations_and_shows_tool_images_without_private_text() {

@@ -222,6 +222,9 @@ struct Conversation {
     active: bool,
     plain: bool,
     message_count: usize,
+    last_reply: Option<crate::api::schema::AgentCompletedReply>,
+    // Claude writes content blocks separately, with the same model message ID.
+    candidate: Option<crate::api::schema::AgentCompletedReply>,
     // A rewind can append a second branch in the same transcript.
     ancestry: VecDeque<(String, usize)>,
 }
@@ -270,6 +273,15 @@ impl Conversation {
                     let removed = self.message_count.saturating_sub(upto);
                     self.messages
                         .truncate(self.messages.len().saturating_sub(removed));
+                    self.candidate = None;
+                    if self.last_reply.as_ref().is_some_and(|reply| {
+                        self.ancestry
+                            .iter()
+                            .skip(index + 1)
+                            .any(|(id, _)| id == &reply.id)
+                    }) {
+                        self.last_reply = None;
+                    }
                     self.message_count = upto;
                     self.ancestry.truncate(index + 1);
                     self.questions.clear();
@@ -337,6 +349,7 @@ impl Conversation {
                             .then(|| (String::new(), false))
                     });
                     if let Some((mut text, local_command)) = user {
+                        self.candidate = None;
                         for id in record["imagePasteIds"]
                             .as_array()
                             .into_iter()
@@ -373,6 +386,42 @@ impl Conversation {
                     }
                 }
                 let mut text = visible_text(&message["content"]).unwrap_or_default();
+                let message_id = message["id"].as_str().unwrap_or(uuid);
+                if self
+                    .candidate
+                    .as_ref()
+                    .is_some_and(|reply| reply.id != message_id)
+                {
+                    self.candidate = None;
+                }
+                let uses_tool = message["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_use"));
+                if uses_tool
+                    || matches!(
+                        message["stop_reason"].as_str(),
+                        Some("tool_use" | "max_tokens")
+                    )
+                {
+                    self.candidate = None;
+                } else if !text.is_empty() {
+                    let candidate = self.candidate.get_or_insert_with(|| {
+                        crate::api::schema::AgentCompletedReply {
+                            id: message_id.to_owned(),
+                            text: String::new(),
+                        }
+                    });
+                    if !candidate.text.is_empty() {
+                        candidate.text.push_str("\n\n");
+                    }
+                    candidate.text.push_str(&text);
+                }
+                if matches!(
+                    message["stop_reason"].as_str(),
+                    Some("end_turn" | "stop_sequence")
+                ) {
+                    self.complete_reply(uuid);
+                }
                 let mut images = paths.blocks(&message["content"]);
                 paths.markdown(&mut text, &mut images);
                 if !text.trim().is_empty() || !images.is_empty() {
@@ -388,6 +437,7 @@ impl Conversation {
                 }
             }
             Some("system") if record["subtype"] == "turn_duration" => {
+                self.complete_reply(uuid);
                 self.active = false;
                 changed = true;
             }
@@ -399,6 +449,13 @@ impl Conversation {
             self.ancestry.pop_front();
         }
         changed
+    }
+
+    fn complete_reply(&mut self, uuid: &str) {
+        if let Some(mut reply) = self.candidate.take() {
+            reply.id = uuid.to_owned();
+            self.last_reply = Some(reply);
+        }
     }
 
     fn push(&mut self, role: ChatRole, mut text: String, images: Vec<ChatImage>) {
@@ -574,6 +631,7 @@ pub(super) async fn follow(
             let binding = ChatProvider::Claude.binding(state.binding.bind(process, id));
             let live = state.live.as_mut().unwrap();
             live.ready = id.is_some();
+            live.update_reply(id, reader.conversation.last_reply.as_ref(), pending);
             live.claude_source.clone_from(&reader.source);
             let rebound = live.chat.binding != binding;
             live.chat.binding = binding;
@@ -623,6 +681,39 @@ mod tests {
 
     fn event(id: &str, uuid: &str, role: &str, content: Value) -> Value {
         json!({"type":role,"sessionId":id,"uuid":uuid,"isSidechain":false,"message":{"role":role,"content":content}})
+    }
+
+    #[test]
+    fn completed_reply_excludes_tools_and_combines_public_blocks_of_final_message() {
+        let mut conversation = Conversation::default();
+        let mut record = event(
+            FIRST,
+            "tools",
+            "assistant",
+            json!([
+                {"type":"text","text":"Progress"}, {"type":"tool_use","name":"inspect"}
+            ]),
+        );
+        conversation.event(FIRST, &record);
+        assert!(conversation.last_reply.is_none());
+        record = event(
+            FIRST,
+            "part-one",
+            "assistant",
+            json!([
+                {"type":"thinking","thinking":"private"}, {"type":"text","text":"part one"}
+            ]),
+        );
+        record["message"]["id"] = json!("reply");
+        conversation.event(FIRST, &record);
+        assert!(conversation.last_reply.is_none());
+        record["uuid"] = json!("part-two");
+        record["message"]["content"] = json!([{"type":"text","text":"part two"}]);
+        record["message"]["stop_reason"] = json!("end_turn");
+        conversation.event(FIRST, &record);
+        let reply = conversation.last_reply.unwrap();
+        assert_eq!(reply.id, "part-two");
+        assert_eq!(reply.text, "part one\n\npart two");
     }
 
     #[test]

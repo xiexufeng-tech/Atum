@@ -1,8 +1,35 @@
 id = "claude"
-version = "2026.10.11.1"
+version = "2026.12.03.1"
 min_engine_version = 2
-updated_at = "2026-10-11T00:00:00Z"
+updated_at = "2026-12-03T00:00:00Z"
 aliases = ["claude-code"]
+
+[[rules]]
+id = "onboarding_theme"
+state = "blocked"
+priority = 990
+region = "bottom_non_empty_lines(24)"
+visible_blocker = true
+contains = ["to change this later, run /theme", "dark mode", "light mode"]
+regex = ['(?i)syntax theme:[^\n]*\s*\z']
+
+[[rules]]
+id = "login_required"
+state = "blocked"
+priority = 990
+region = "bottom_non_empty_lines(10)"
+visible_blocker = true
+contains = ["select login method", "claude account", "anthropic console account"]
+regex = ['(?i)(?:3rd-party platform|third-party platform)[^\n]*(?:\n\s+[^\n]*)?\s*\z']
+
+[[rules]]
+id = "trust_directory"
+state = "blocked"
+priority = 990
+region = "bottom_non_empty_lines(18)"
+visible_blocker = true
+contains = ["accessing workspace", "yes, i trust this folder"]
+regex = ['(?i)enter to confirm\s*·\s*esc to cancel\s*\z']
 
 [[rules]]
 id = "osc_title_working"

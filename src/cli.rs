@@ -25,6 +25,7 @@ mod api;
 mod completion;
 mod integration;
 mod machine;
+pub(crate) mod managed;
 pub(crate) mod notification;
 pub(crate) mod pane;
 pub(crate) mod plugin;

@@ -1,7 +1,16 @@
 id = "codex"
-version = "2026.10.11.1"
+version = "2026.12.03.1"
 min_engine_version = 3
-updated_at = "2026-10-11T00:00:00Z"
+updated_at = "2026-12-03T00:00:00Z"
+
+[[rules]]
+id = "login_required"
+state = "blocked"
+priority = 1100
+region = "bottom_non_empty_lines(15)"
+visible_blocker = true
+contains = ["sign in with chatgpt", "sign in with device code"]
+regex = ['(?i)press enter to continue\s*\z']
 
 [[rules]]
 id = "osc_title_blocked"

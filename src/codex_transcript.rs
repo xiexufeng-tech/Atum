@@ -179,7 +179,19 @@ impl QuestionPage {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Inspection {
+    pub codex_thread_started: bool,
+    pub session_id: Option<String>,
+    pub last_reply: Option<crate::api::schema::AgentCompletedReply>,
+    pub question: Option<String>,
+    pub busy: bool,
+}
+
 struct Live {
+    codex_thread_started: bool,
+    session_id: Option<String>,
+    last_reply: Option<crate::api::schema::AgentCompletedReply>,
     process: Process,
     chat: CodexChat,
     candidates: Vec<PathBuf>,
@@ -196,6 +208,22 @@ struct Live {
 }
 
 impl Live {
+    fn update_reply(
+        &mut self,
+        session_id: Option<&str>,
+        reply: Option<&crate::api::schema::AgentCompletedReply>,
+        catching_up: bool,
+    ) {
+        if self.session_id.as_deref() != session_id {
+            self.session_id = session_id.map(str::to_owned);
+            self.last_reply = None;
+        }
+        let reply = reply.filter(|_| !catching_up);
+        if self.last_reply.as_ref() != reply {
+            self.last_reply = reply.cloned();
+        }
+    }
+
     // Bridge the interval between PTY submission and the provider's first turn event.
     // Commands handled entirely by the native CLI may never create a turn.
     fn update_turn(
@@ -310,6 +338,9 @@ impl Monitor {
             };
             let binding = provider.binding(state.binding.bind(process, None));
             state.live = Some(Live {
+                codex_thread_started: false,
+                session_id: None,
+                last_reply: None,
                 process,
                 candidates: Vec::new(),
                 preview: TurnPreview::Inactive,
@@ -447,6 +478,25 @@ impl Monitor {
 
     pub(crate) fn active(&self) -> bool {
         self.0.lock().unwrap().live.is_some()
+    }
+
+    pub(crate) fn inspection(&self, shell: u32) -> Option<Inspection> {
+        let binding = self.0.lock().unwrap().live.as_ref()?.chat.binding.clone();
+        if !self.matches(&binding, shell) {
+            return None;
+        }
+        let state = self.0.lock().unwrap();
+        let live = state
+            .live
+            .as_ref()
+            .filter(|live| live.chat.binding == binding && live.ready)?;
+        Some(Inspection {
+            codex_thread_started: live.codex_thread_started,
+            session_id: live.session_id.clone(),
+            last_reply: live.last_reply.clone(),
+            question: live.questions.first().map(|q| q.question.clone()),
+            busy: live.chat.thinking,
+        })
     }
 
     pub(crate) fn matches(&self, binding: &str, shell: u32) -> bool {
@@ -593,6 +643,8 @@ async fn follow(
                 || (reader.candidates.is_empty() && state.binding.last_session.is_none());
             let live = state.live.as_mut().unwrap();
             live.ready = ready;
+            live.codex_thread_started = log.thread_started();
+            live.update_reply(reader.id(), reader.last_reply.as_ref(), pending);
             live.question_cursor = reader.question_cursor();
             let rebound = binding
                 .as_ref()
@@ -704,6 +756,9 @@ mod tests {
     fn test_live() -> Live {
         let job = tokio::spawn(std::future::pending::<()>());
         Live {
+            codex_thread_started: false,
+            session_id: None,
+            last_reply: None,
             process: Process { pid: 1, started: 1 },
             chat: CodexChat {
                 thinking: false,
