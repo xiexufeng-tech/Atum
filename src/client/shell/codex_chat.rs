@@ -1,9 +1,11 @@
 use super::*;
 use crate::client::chat_images::{self, DraftImage};
+use crate::client::{CHAT_THINKING_FRAMES, CHAT_THINKING_INTERVAL};
 use crate::codex_transcript::{ChatRole, CodexChat};
 use crossterm::event::{KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
+use std::{ops::Range, time::Instant};
 
 mod images;
 mod question;
@@ -19,6 +21,7 @@ pub(super) struct ChatHit {
     pub(super) target: ChatTarget,
     rect: Rect,
     supports_image_input: bool,
+    thinking_rect: Rect,
     max_scroll: usize,
     picker: Option<PickerHit>,
 }
@@ -56,10 +59,22 @@ impl Default for Draft {
 pub(super) struct ChatState {
     pub(super) focused: Option<ChatTarget>,
     drafts: HashMap<ChatTarget, Draft>,
+    thinking_frame: usize,
+    pub(super) next_thinking_frame: Option<Instant>,
     pub(super) capture_answer_click: bool,
 }
 
 impl ChatState {
+    pub(super) fn set_thinking_visible(&mut self, visible: bool, now: Instant) {
+        if visible {
+            self.next_thinking_frame
+                .get_or_insert(now + CHAT_THINKING_INTERVAL);
+        } else {
+            self.next_thinking_frame = None;
+            self.thinking_frame = 0;
+        }
+    }
+
     pub(super) fn reconcile(&mut self, snapshot: &ClientShellSnapshot, focus_changed: bool) {
         let exists = |target: &ChatTarget| {
             snapshot.panes.iter().any(|pane| {
@@ -94,7 +109,8 @@ fn history<'a>(
     draft: &mut Draft,
     width: u16,
     palette: &Palette,
-) -> Paragraph<'a> {
+    thinking_frame: usize,
+) -> (Paragraph<'a>, Option<Range<usize>>) {
     draft.previews.prepare(
         width,
         palette.panel_bg,
@@ -124,15 +140,16 @@ fn history<'a>(
             lines.extend_from_slice(draft.previews.lines(image));
         }
     }
-    if chat.thinking && chat.question.is_none() {
+    let thinking_line = (chat.thinking && chat.question.is_none()).then(|| {
         if !lines.is_empty() {
             lines.push(Line::default());
         }
         lines.push(Line::styled(
-            "正在思考…",
+            CHAT_THINKING_FRAMES[thinking_frame],
             Style::default().fg(palette.subtext0),
         ));
-    }
+        lines.len() - 1
+    });
     if !draft.images.is_empty() && draft.picker.is_none() {
         let count = draft.images.len();
         lines.push(Line::default());
@@ -142,7 +159,14 @@ fn history<'a>(
         }
         lines.push(Line::styled("输入为空时按退格移除末图", heading));
     }
-    Paragraph::new(lines).wrap(Wrap { trim: false })
+    let wrap = Wrap { trim: false };
+    let thinking_rows_from_bottom = thinking_line.map(|index| {
+        let wrapped_height =
+            |line: &Line<'_>| Paragraph::new(line.clone()).wrap(wrap).line_count(width);
+        let after: usize = lines[index + 1..].iter().map(wrapped_height).sum();
+        after..after + wrapped_height(&lines[index])
+    });
+    (Paragraph::new(lines).wrap(wrap), thinking_rows_from_bottom)
 }
 
 pub(super) fn render(
@@ -212,15 +236,31 @@ pub(super) fn render(
         if picker.is_none() {
             draft.picker = None;
         }
-        let content = history(chat, draft, width, palette);
-        let max_scroll = content
-            .line_count(width)
-            .saturating_sub(usize::from(body.height));
+        let (content, thinking_rows) = history(chat, draft, width, palette, state.thinking_frame);
+        let height = content.line_count(width);
+        let max_scroll = height.saturating_sub(usize::from(body.height));
         draft.scroll_from_bottom = draft.scroll_from_bottom.min(max_scroll);
-        let top = max_scroll - draft.scroll_from_bottom;
-        content
-            .scroll((u16::try_from(top).unwrap_or(u16::MAX), 0))
-            .render(body, &mut buffer);
+        let top = u16::try_from(max_scroll - draft.scroll_from_bottom).unwrap_or(u16::MAX);
+        let thinking_rect = thinking_rows.map_or(Rect::default(), |rows| {
+            let first = height
+                .saturating_sub(rows.end)
+                .saturating_sub(usize::from(top));
+            let end = height
+                .saturating_sub(rows.start)
+                .saturating_sub(usize::from(top))
+                .min(usize::from(body.height));
+            if first >= end {
+                return Rect::default();
+            }
+            let label_width = Line::raw(CHAT_THINKING_FRAMES[0]).width() as u16;
+            Rect::new(
+                body.x,
+                body.y + first as u16,
+                width.min(label_width),
+                (end - first) as u16,
+            )
+        });
+        content.scroll((top, 0)).render(body, &mut buffer);
         let editor = Rect::new(x, rect.bottom() - 1, width, 1);
         let cursor = if let Some(picker) = &draft.picker {
             if let Some(custom) = picker.custom.as_ref().filter(|_| picker.pending.is_none()) {
@@ -289,6 +329,7 @@ pub(super) fn render(
             target,
             rect,
             supports_image_input: chat.supports_image_input,
+            thinking_rect,
             max_scroll,
             picker,
         });
@@ -297,6 +338,19 @@ pub(super) fn render(
 }
 
 impl ClientShellState {
+    pub(crate) fn tick_chat_thinking(&mut self, now: Instant) -> bool {
+        if self
+            .chat
+            .next_thinking_frame
+            .is_none_or(|deadline| now < deadline)
+        {
+            return false;
+        }
+        self.chat.thinking_frame = (self.chat.thinking_frame + 1) % CHAT_THINKING_FRAMES.len();
+        self.chat.next_thinking_frame = Some(now + CHAT_THINKING_INTERVAL);
+        true
+    }
+
     pub(super) fn chat_input_active(&self) -> bool {
         self.chat.focused.is_some()
             && self.mode == ClientShellMode::Terminal
@@ -724,21 +778,44 @@ impl ClientShellState {
         true
     }
 
+    fn can_show_desktop_chats(&self, cols: u16, rows: u16) -> bool {
+        self.overlay.is_none()
+            && !self.popup_pending
+            && self.popup_terminal_id.is_none()
+            && self.mode == ClientShellMode::Terminal
+            && self.endpoint_error.is_none()
+            && self.config_diagnostic.is_none()
+            && self.copy_feedback.is_none()
+            && self.endpoint_status(&self.active_endpoint_id) == Some(ClientEndpointStatus::Online)
+            && self.last_composed_size == Some((cols, rows))
+    }
+
+    pub(super) fn update_thinking_visibility(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        occlusion: &crate::kitty_graphics::surface::Occlusion,
+        now: Instant,
+    ) {
+        let native =
+            crate::client::desktop::current().is_some() && self.can_show_desktop_chats(cols, rows);
+        let visible = self.hits.chats.iter().any(|hit| {
+            (!native
+                || !hit
+                    .rect
+                    .intersection(self.hits.notification_toast)
+                    .is_empty())
+                && occlusion.any_cell_visible(hit.thinking_rect)
+        });
+        self.chat.set_thinking_visible(visible, now);
+    }
+
     pub(crate) fn desktop_chat_panels(
         &self,
         cols: u16,
         rows: u16,
     ) -> Vec<crate::client::desktop::DesktopChatPanel> {
-        if self.overlay.is_some()
-            || self.popup_pending
-            || self.popup_terminal_id.is_some()
-            || self.mode != ClientShellMode::Terminal
-            || self.endpoint_error.is_some()
-            || self.config_diagnostic.is_some()
-            || self.copy_feedback.is_some()
-            || self.endpoint_status(&self.active_endpoint_id) != Some(ClientEndpointStatus::Online)
-            || self.last_composed_size != Some((cols, rows))
-        {
+        if !self.can_show_desktop_chats(cols, rows) {
             return Vec::new();
         }
         let Some(snapshot) = self.snapshot.as_deref() else {

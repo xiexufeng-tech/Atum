@@ -44,29 +44,98 @@ fn state() -> ClientShellState {
 }
 
 #[test]
-fn chat_history_shows_thinking_until_a_question_or_completion() {
+fn chat_thinking_ticks_without_server_updates_only_while_visible() {
+    use crate::client::CHAT_THINKING_INTERVAL;
+
     let mut state = state();
     let mut projection = projected();
-    let is_visible = |state: &mut ClientShellState| {
+    let dots = |state: &mut ClientShellState| {
         frame_rows(&state.compose(106, 20).unwrap())
             .iter()
-            .any(|row| row.replace(' ', "").contains("正在思考…"))
+            .find_map(|row| {
+                row.replace(' ', "")
+                    .split_once("正在思考")
+                    .map(|(_, tail)| tail.chars().take_while(|&ch| ch == '.').count())
+            })
     };
-    assert!(!is_visible(&mut state));
+
+    assert_eq!(dots(&mut state), None);
+    assert!(state.chat.next_thinking_frame.is_none());
     projection.panes[0].codex_chat.as_mut().unwrap().thinking = true;
     state.set_snapshot(Box::new(projection.clone()));
-    assert!(is_visible(&mut state));
+    assert_eq!(dots(&mut state), Some(1));
+    let first = state.chat.next_thinking_frame.unwrap();
+    assert!(!state.tick_chat_thinking(first - std::time::Duration::from_millis(1)));
+    assert_eq!(dots(&mut state), Some(1));
+    for (index, count) in [2, 3, 1].into_iter().enumerate() {
+        let now = first + CHAT_THINKING_INTERVAL * index as u32;
+        assert!(state.tick_chat_thinking(now));
+        assert_eq!(dots(&mut state), Some(count));
+    }
+
+    // A newer snapshot can arrive before its matching surface. The old frame
+    // stays on screen, so receiving the pair must not restart the dot cycle.
+    let deadline = state.chat.next_thinking_frame.unwrap();
+    assert!(state.tick_chat_thinking(deadline));
+    projection.revision += 1;
+    state.set_snapshot(Box::new(projection.clone()));
+    assert!(state.compose(106, 20).is_none());
+    let mut surface = full_surface(&state);
+    surface.projection_revision = projection.revision;
+    state.set_pane_surface(surface);
+    assert_eq!(dots(&mut state), Some(2));
+
+    let panel = state.desktop_chat_panels(106, 20).remove(0);
+    mouse(&mut state, MouseEventKind::ScrollUp, panel.rect);
+    assert_eq!(dots(&mut state), None);
+    assert!(!state.tick_chat_thinking(first + CHAT_THINKING_INTERVAL * 3));
+    mouse(&mut state, MouseEventKind::ScrollDown, panel.rect);
+    assert_eq!(dots(&mut state), Some(1));
 
     projection.panes[0].codex_chat.as_mut().unwrap().question =
         Some(crate::codex_transcript::ChatQuestion {
             question: "Continue?".into(),
             ..Default::default()
         });
-    state.set_snapshot(Box::new(projection));
-    assert!(!is_visible(&mut state));
+    state.set_snapshot(Box::new(projection.clone()));
+    assert_eq!(dots(&mut state), None);
+    assert!(state.chat.next_thinking_frame.is_none());
 
-    state.set_snapshot(Box::new(projected()));
-    assert!(!is_visible(&mut state));
+    let chat = projection.panes[0].codex_chat.as_mut().unwrap();
+    chat.question = None;
+    chat.thinking = false;
+    state.set_snapshot(Box::new(projection));
+    assert_eq!(dots(&mut state), None);
+    assert!(state.chat.next_thinking_frame.is_none());
+}
+
+#[test]
+fn wrapped_thinking_dots_keep_history_still_and_pause_under_an_overlay() {
+    let mut state = state();
+    let mut projection = projected();
+    projection.panes[0].codex_chat.as_mut().unwrap().thinking = true;
+    state.set_snapshot(Box::new(projection));
+    let mut surface = full_surface(&state);
+    surface.panes[0].rect.width = 24;
+    surface.panes[0].inner_rect.width = 11;
+    state.set_pane_surface(surface);
+
+    let history = |state: &mut ClientShellState| {
+        frame_rows(&state.compose(106, 20).unwrap())
+            .join("\n")
+            .replace(['.', '\u{a0}'], " ")
+    };
+    let initial = history(&mut state);
+    for _ in 0..3 {
+        assert!(state.tick_chat_thinking(state.chat.next_thinking_frame.unwrap()));
+        assert_eq!(history(&mut state), initial);
+    }
+
+    let mut occlusion = crate::kitty_graphics::surface::Occlusion::default();
+    occlusion.cover(state.desktop_chat_panels(106, 20)[0].rect);
+    let deadline = state.chat.next_thinking_frame.unwrap();
+    state.update_thinking_visibility(106, 20, &occlusion, deadline);
+    assert!(!state.tick_chat_thinking(deadline));
 }
 
 fn key(state: &mut ClientShellState, code: KeyCode) -> ClientShellInput {

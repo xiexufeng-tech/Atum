@@ -44,6 +44,11 @@ mod terminal_setup;
 mod timer;
 mod transport;
 
+const CHAT_THINKING_INTERVAL: Duration = Duration::from_millis(400);
+// Reserve all three dot positions even when the terminal wraps a narrow panel.
+const CHAT_THINKING_FRAMES: [&str; 3] =
+    ["正在思考.\u{a0}\u{a0}", "正在思考..\u{a0}", "正在思考..."];
+
 fn chat_option_enabled(question: &crate::codex_transcript::ChatQuestion, index: usize) -> bool {
     question.advance_option != Some(index) || !question.checked.is_empty()
 }
@@ -2595,6 +2600,7 @@ async fn run_client_loop(
                         outcome.repaint |= notification_repaint
                             | shell.tick_copy_feedback(now)
                             | shell.tick_workspace_highlight(now)
+                            | shell.tick_chat_thinking(now)
                             | shell.tick_endpoint_error(now);
                         let frame = outcome
                             .repaint

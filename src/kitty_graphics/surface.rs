@@ -64,6 +64,11 @@ pub(crate) struct Occlusion {
 }
 
 impl Occlusion {
+    pub(crate) fn any_cell_visible(&self, area: Rect) -> bool {
+        area.positions()
+            .any(|pos| !self.regions.iter().any(|covered| covered.contains(pos)))
+    }
+
     pub(crate) fn cover(&mut self, rect: Rect) {
         if !rect.is_empty() {
             self.regions.push(rect);

@@ -4,6 +4,7 @@ mod question;
 
 use super::{ClientLoopEvent, CELL_HEIGHT, CELL_WIDTH};
 use crate::client::endpoint::ClientEndpointId;
+use crate::client::{CHAT_THINKING_FRAMES, CHAT_THINKING_INTERVAL};
 use crate::codex_transcript::{ChatMessage, ChatProvider, ChatQuestion, ChatRole};
 use crate::protocol::{CodexChatResult, CodexChatSubmit};
 use attachments::{Attachments, MessageRow};
@@ -223,6 +224,54 @@ struct PendingMessage {
     id: u64,
     text: String,
     _timeout: gpui::Task<()>,
+}
+
+struct ThinkingIndicator {
+    frame: usize,
+    _timer: gpui::Task<()>,
+}
+
+impl ThinkingIndicator {
+    fn element(window: &mut Window, cx: &mut App) -> Entity<Self> {
+        // GPUI drops the element state and its timer when the indicator leaves the view.
+        window.with_global_id("thinking-indicator".into(), |id, window| {
+            window.with_element_state(id, |indicator: Option<Entity<Self>>, _| {
+                let indicator = indicator.unwrap_or_else(|| cx.new(Self::new));
+                (indicator.clone(), indicator)
+            })
+        })
+    }
+
+    fn new(cx: &mut Context<Self>) -> Self {
+        let executor = cx.background_executor().clone();
+        let timer = cx.spawn(async move |indicator, cx| loop {
+            executor.timer(CHAT_THINKING_INTERVAL).await;
+            if indicator
+                .update(cx, |indicator, cx| {
+                    indicator.frame = (indicator.frame + 1) % CHAT_THINKING_FRAMES.len();
+                    cx.notify();
+                })
+                .is_err()
+            {
+                break;
+            }
+        });
+        Self {
+            frame: 0,
+            _timer: timer,
+        }
+    }
+}
+
+impl Render for ThinkingIndicator {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .py(px(8.))
+            .text_size(px(12.))
+            .text_color(rgb(0xa8a8a8))
+            .whitespace_nowrap()
+            .child(CHAT_THINKING_FRAMES[self.frame])
+    }
 }
 
 struct Chat {
@@ -680,13 +729,7 @@ impl Render for Chat {
             );
         }
         if self.thinking && self.question.is_none() {
-            history = history.child(
-                div()
-                    .py(px(8.))
-                    .text_size(px(12.))
-                    .text_color(rgb(0xa8a8a8))
-                    .child("正在思考…"),
-            );
+            history = history.child(ThinkingIndicator::element(window, cx));
         }
         let enabled = if self.custom_answer_active() {
             self.question.as_ref().is_some_and(|card| card.ready())
