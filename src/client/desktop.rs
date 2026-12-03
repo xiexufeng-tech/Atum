@@ -16,6 +16,9 @@ use crate::protocol::FrameData;
 use gpui::{point, px, size, App, AppContext, Application, Bounds, WindowBounds, WindowOptions};
 use tokio::sync::mpsc;
 
+#[cfg(target_os = "macos")]
+gpui::actions!(atum, [Quit]);
+
 const CELL_WIDTH: f32 = 9.;
 const CELL_HEIGHT: f32 = 20.;
 type Geometry = (u16, u16, u32, u32, bool);
@@ -166,6 +169,15 @@ pub(super) fn open() -> io::Result<()> {
     let result = Arc::new(Mutex::new(None));
     let launch_result = result.clone();
     Application::new().run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        {
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
+            cx.set_menus(vec![gpui::Menu {
+                name: "Atum".into(),
+                items: vec![gpui::MenuItem::action("Quit Atum", Quit)],
+            }]);
+        }
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
