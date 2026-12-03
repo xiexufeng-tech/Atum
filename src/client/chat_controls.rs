@@ -73,7 +73,7 @@ impl ControlBar {
 fn effort_read_only_reason(chat: &CodexChat) -> Option<&str> {
     let state = chat.control.as_ref()?;
     if !state.effort_supported {
-        return None;
+        return Some("请更新并重启后台");
     }
     state
         .effort_read_only_reason

@@ -290,6 +290,9 @@ impl App {
             return state;
         }
         let mut memory = runtime.native_memory(&identity);
+        if provider == Provider::Antigravity {
+            frame.seed_agy_startup(&mut state, &memory);
+        }
         if provider == Provider::Codex {
             let (model, permission, effort) = runtime.codex_recorded_settings();
             for (kind, value) in [

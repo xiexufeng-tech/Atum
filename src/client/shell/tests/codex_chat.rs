@@ -855,7 +855,7 @@ fn chat_effort_shows_session_value_and_disables_all_entry_points_when_read_only(
         ),
         (true, true, false, None, Some("请等待当前回复完成")),
         (true, false, true, None, Some("请先处理当前审批")),
-        (false, false, false, None, None),
+        (false, false, false, None, Some("请更新并重启后台")),
     ] {
         let mut projection = projected();
         let chat = projection.panes[0].codex_chat.as_mut().unwrap();
@@ -872,6 +872,7 @@ fn chat_effort_shows_session_value_and_disables_all_entry_points_when_read_only(
         let screen = rows.join("").replace(' ', "");
         assert!(screen.contains("F7模型model-afast"));
         assert!(screen.contains("F8权限ask"));
+        assert!(screen.contains("思考程度high"));
         assert_eq!(screen.contains("F9思考程度high"), supported);
         let panel = state.desktop_chat_panels(106, 20).remove(0);
         let bar = panel.controls.unwrap();
@@ -890,6 +891,37 @@ fn chat_effort_shows_session_value_and_disables_all_entry_points_when_read_only(
         );
         assert!(click.actions.is_empty());
     }
+}
+
+#[test]
+fn chat_shows_read_only_effort_with_an_older_daemon() {
+    use crate::api::schema::AgentControlKind;
+    let mut shell = state();
+    let mut snapshot = projected();
+    let chat = snapshot.panes[0].codex_chat.as_mut().unwrap();
+    chat.control = Some(
+        serde_json::from_value(serde_json::json!({
+            "provider": "codex", "model": "model-a", "permission": "ask"
+        }))
+        .unwrap(),
+    );
+    shell.set_snapshot(Box::new(snapshot));
+    let screen = frame_rows(&shell.compose(106, 20).unwrap())
+        .join("")
+        .replace(' ', "");
+    assert!(screen.contains("思考程度未确认"));
+    assert!(!screen.contains("F9"));
+    let bar = shell
+        .desktop_chat_panels(106, 20)
+        .remove(0)
+        .controls
+        .unwrap();
+    assert_eq!(bar.label(AgentControlKind::Effort), "思考程度 未确认");
+    assert!(!bar.can_open(AgentControlKind::Effort));
+    assert!(bar
+        .effort_read_only_reason
+        .unwrap()
+        .contains("请更新并重启后台"));
 }
 
 #[test]

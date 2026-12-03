@@ -72,9 +72,11 @@ fn completion(frame: &NativeFrame, provider: Provider, cmd: &str) -> bool {
         Provider::Antigravity => {
             frame.rows.get(row + 1).is_some_and(|s| rule(s))
                 && frame.rows.get(row + 2).is_some_and(|s| suggested(s))
-                && frame.rows[row + 3..]
-                    .iter()
-                    .any(|s| s.contains("enter Select") && s.contains("tab Complete"))
+                && frame.rows.get(row + 3).is_some_and(|s| {
+                    // agy clips this hint to the pane width, including the final Tab label.
+                    s.starts_with("↑/↓ Navigate · enter Select")
+                        && "↑/↓ Navigate · enter Select · tab Complete".starts_with(s)
+                })
         }
     }
 }
@@ -142,7 +144,12 @@ impl Probe {
                             return Some(vec![b'\r']);
                         }
                         if self.provider == Provider::Antigravity && index == picker.focus {
-                            self.value = frame.agy_selected_effort();
+                            // The pointer can be outside the visible track on a narrow pane.
+                            self.value = frame
+                                .agy_footer_model()
+                                .filter(|(model, _)| *model == option.value)
+                                .map(|(_, level)| level.to_owned())
+                                .or_else(|| frame.agy_selected_effort());
                         }
                     } else {
                         self.value = Some(option.value.clone());
@@ -544,6 +551,30 @@ mod tests {
         assert_eq!(p.value.as_deref(), Some("max"));
         assert_eq!(p.next_keys(&levels, false), Some(vec![27]));
         assert_eq!(p.next_keys(&model, false), Some(vec![27]));
+    }
+
+    #[test]
+    fn agy_probe_reads_a_scrolled_startup_at_36_columns() {
+        let mut probe = probe(Provider::Antigravity, Kind::Effort, "/model");
+        let draft = screen("> /model\n────────────────────────────────────\n> /model  Set a model, or run a ...\n  ↑/↓ Navigate · enter Select · tab\nesc to cancel   Gemini 4 Neon · high", 0);
+        assert_eq!(probe.next_keys(&draft, false), Some(vec![b'\r']));
+        let picker = screen("Switch Model\n  Search:\n          ────────────────────\n> Gemini 4 Neon     (current · 512K)\n  Gemini 3.1 Pro\n  Effort  ◂     ●━━━━━━━━●━━━━━━━━◉─\n               low    medium    high\nKeyboard: ↑/↓ Navigate  ←/→ Effort\n  enter Select  esc Go Back\n                Gemini 4 Neon · high", 9);
+        assert_eq!(picker.agy_selected_effort().as_deref(), Some("high"));
+        let mut clipped_probe = probe.clone();
+        let mut clipped_picker = picker.clone();
+        clipped_picker.rows[5] = clipped_picker.rows[5].replace('◉', "●");
+        *clipped_picker.rows.last_mut().unwrap() = "Gemini 4 Neon · xhigh".into();
+        assert_eq!(
+            clipped_probe.next_keys(&clipped_picker, false),
+            Some(vec![27])
+        );
+        assert_eq!(clipped_probe.value.as_deref(), Some("xhigh"));
+        assert_eq!(probe.next_keys(&picker, false), Some(vec![27]));
+        assert_eq!(probe.model.as_deref(), Some("Gemini 4 Neon"));
+        assert_eq!(probe.value.as_deref(), Some("high"));
+        let mut gone = picker;
+        gone.rows.extend([">".into(), "? for shortcuts".into()]);
+        assert!(gone.picker(Provider::Antigravity, Kind::Model).is_none());
     }
 
     #[test]

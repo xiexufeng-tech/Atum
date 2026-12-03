@@ -1,4 +1,5 @@
 //! Read the active native dialog. Only the current application screen is actionable.
+mod agy;
 mod effort;
 mod status;
 use super::{codex_question::Row, PaneRuntime};
@@ -352,55 +353,6 @@ impl NativeFrame {
         (picker.focus < picker.menu.options.len()).then_some(picker)
     }
 
-    fn agy_model(&self) -> Option<Picker> {
-        let keyboard = self.rows.iter().rposition(|s| {
-            s.starts_with("Keyboard:")
-                && s.contains("Navigate")
-                && s.contains("enter Select")
-                && s.contains("esc Go Back")
-        })?;
-        if self.rows.len() - keyboard > 2 {
-            return None;
-        }
-        let header = self.rows[..keyboard]
-            .iter()
-            .rposition(|s| s == "Switch Model")?;
-        let start = self.rows[header + 1..keyboard]
-            .iter()
-            .position(|s| s.starts_with("───"))?
-            + header
-            + 2;
-        let mut result = Picker {
-            menu: menu("Switch Model"),
-            focus: usize::MAX,
-            more_above: false,
-            more_below: false,
-        };
-        for line in &self.rows[start..keyboard] {
-            if line.starts_with("Effort ") {
-                break;
-            }
-            let (focused, label) = marked(line);
-            let label = label.trim();
-            if label.is_empty() || label.starts_with(['↑', '↓']) {
-                continue;
-            }
-            let (label, desc) = label
-                .split_once("  ")
-                .map_or((label, None), |(l, d)| (l, Some(d.trim())));
-            if focused {
-                result.focus = result.menu.options.len()
-            }
-            result.menu.options.push(choice(
-                label,
-                desc.is_some_and(|d| d.starts_with("(current")),
-                desc,
-            ));
-        }
-        result.menu.scope = Some("当前会话及新会话默认模型".into());
-        (result.focus < result.menu.options.len()).then_some(result)
-    }
-
     pub fn state(&self, provider: Provider, identity: &str) -> State {
         let mut model = None;
         let mut permission = None;
@@ -408,14 +360,9 @@ impl NativeFrame {
         let bottom: Vec<_> = self.rows.iter().rev().take(3).collect();
         match provider {
             Provider::Antigravity => {
-                if let Some(last) = self.rows.last() {
-                    let segment = last.rsplit("  ").next().unwrap_or(last).trim();
-                    if let Some((m, value)) = segment.rsplit_once(" · ") {
-                        if !m.is_empty() && effort_value(value).is_some() {
-                            effort = effort_value(value).map(str::to_owned);
-                            model = Some(m.rsplit(" · ").next().unwrap_or(m).to_owned());
-                        }
-                    }
+                if let Some((name, level)) = self.agy_footer_model() {
+                    model = Some(name.to_owned());
+                    effort = Some(level.to_owned());
                 }
                 // The neutral mode has no badge. Only identify it on the idle footer.
                 if let Some(footer) = bottom.iter().find(|s| s.starts_with("? for shortcuts")) {
@@ -935,6 +882,51 @@ mod tests {
         assert!(!p.menu.description.unwrap().contains("Ask Codex"));
         frame.indents[6] = 0;
         assert!(frame.approval(Provider::Codex, "s").is_none());
+    }
+
+    #[test]
+    fn agy_stacked_banner_seeds_only_the_fresh_sessions_missing_model() {
+        let banner = "  ▄▀▀      ▀▀▄\n  Antigravity CLI 1.5.23\n  Gemini API key\n  Gemini 4 Neon (High)\n  /tmp/fixture";
+        let rule = "─".repeat(36);
+        let startup = format!("{banner}\n{rule}\n>\n{rule}\n? for shortcuts");
+        for (label, effort) in [
+            ("Gemini 4 Neon (High)", Some("high")),
+            ("Gemini 4 Neon", None),
+        ] {
+            let mut native = frame(&startup.replace("Gemini 4 Neon (High)", label));
+            native.cursor_row = Some(6);
+            let mut state = native.state(Provider::Antigravity, "agy:a");
+            native.seed_agy_startup(&mut state, &Memory::default());
+            assert_eq!(state.model.as_deref(), Some("Gemini 4 Neon"));
+            assert_eq!(state.effort.as_deref(), effort);
+        }
+        // The banner survives redraws, including when the user has already switched models.
+        for (screen, cached, expected) in [
+            (
+                format!("{startup}      Gemini 3.1 Pro · low"),
+                None,
+                Some("Gemini 3.1 Pro"),
+            ),
+            (startup.clone(), Some("Gemini 4 Carbon"), None),
+            (
+                startup.replace(
+                    "/tmp/fixture",
+                    "/tmp/fixture\n> /model\n  ⎿ Exited /model command",
+                ),
+                None,
+                None,
+            ),
+        ] {
+            let mut native = frame(&screen);
+            native.cursor_row = Some(native.rows.len() - 3);
+            let mut state = native.state(Provider::Antigravity, "agy:a");
+            let mut memory = Memory::default();
+            if let Some(value) = cached {
+                memory.observed.insert(Kind::Model, value.into());
+            }
+            native.seed_agy_startup(&mut state, &memory);
+            assert_eq!(state.model.as_deref(), expected);
+        }
     }
 
     #[test]

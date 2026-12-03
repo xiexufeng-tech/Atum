@@ -18,8 +18,14 @@ pub(super) fn toolbar(
         (8, AgentControlKind::Permission),
     ]
     .into_iter()
-    .filter(|(_, kind)| *kind != AgentControlKind::Effort || bar.effort_supported)
-    .map(|(key, kind)| (kind, format!("F{key} {}", bar.label(kind))))
+    .map(|(key, kind)| {
+        let label = bar.label(kind);
+        if kind == AgentControlKind::Effort && !bar.effort_supported {
+            (kind, label)
+        } else {
+            (kind, format!("F{key} {label}"))
+        }
+    })
     .collect();
     let mut x = body.x;
     let mut y = body.y;

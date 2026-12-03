@@ -86,10 +86,10 @@ impl NativeFrame {
 
     /// agy previews the focused model's effort. The caller must confirm that model is current.
     pub fn agy_selected_effort(&self) -> Option<String> {
-        let track = self
-            .rows
-            .iter()
-            .rposition(|s| s.starts_with("Effort ") && s.contains('◂') && s.contains('▸'))?;
+        let track = self.rows.iter().rposition(|s| {
+            s.strip_prefix("Effort ")
+                .is_some_and(|track| track.trim_start().starts_with('◂'))
+        })?;
         let row = &self.rows[track];
         if row.matches('◉').count() != 1 {
             return None;

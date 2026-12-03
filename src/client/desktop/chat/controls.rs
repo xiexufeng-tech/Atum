@@ -38,9 +38,6 @@ impl Chat {
             ("effort-menu", AgentControlKind::Effort),
             ("permission-menu", AgentControlKind::Permission),
         ] {
-            if kind == AgentControlKind::Effort && !bar.effort_supported {
-                continue;
-            }
             let enabled =
                 bar.can_open(kind) && self.question.is_none() && !self.target.binding.is_empty();
             row = row.child(
